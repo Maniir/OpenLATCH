@@ -13,6 +13,11 @@ option names, the same kinds of output file. There is no GUI.
 openlatch macros/latch_configs/example_sky130_16x32.py
 ```
 
+![A 16-word, 8-bit latch array with its parts labelled: the core of latches, the west strip of decoders and clock gates, the write data flip-flops, the address predecoders and the read outputs](docs/images/anatomy.png)
+
+*A finished macro: 16 words of 8 bits. [How it works](#how-it-works) explains
+the parts.*
+
 **Contents:**
 [When to use it](#when-to-use-a-latch-array) ·
 [Install](#install) ·
@@ -374,24 +379,10 @@ used to write the GDS and to judge the result.
 
 ### The grid
 
-```text
-            north: read_data
-     +--------+------------------------------+
-     |        |  read muxes, output drivers, |
-     |        |  read flops (sync_read)      |
-     +--------+------------------------------+  met3 power bus
- w   | write  | bit 0    bit 1    ... bit 31 |
- e   | decode,| [latch][tristate] ...        |  word 15
- s   | clock  | [latch][tristate] ...        |  word 14
- t   | gates, |   ...                        |   ...
-     | read   | [latch][tristate] ...        |  word 0
-     | selects|                              |
-     +--------+------------------------------+  met3 power bus
-     | address predecode, clock buffers,     |
-     | write data flops                      |
-     +---------------------------------------+
-            south: write_data
-```
+The picture at the top of this page shows the parts. Up close, this is one bit of
+two neighbouring words:
+
+![Two tiles of the grid. Left, the cells: a dlxtp_1 latch and an einvn_0 tristate inverter per bit. Right, the wires over them: write data and bit line running vertically on met2, gated clock and read select running horizontally on met3](docs/images/tile.png)
 
 - **A bit** is one tile: a `dlxtp_1` latch and, for each read port, an `einvn_0`
   tristate inverter beside it.
@@ -432,6 +423,8 @@ of the worst setup slack.
 
 ### Other shapes
 
+![Seven arrays at the same scale: 16 x 64 bits flat and folded, two read ports, 128 words with two per row, 16 x 32 plain and turned, and 256 words in two segments](docs/images/shapes.png)
+
 - **`words_per_row`** interleaves words by bit: with 2, columns hold bit 0 of
   word 0, bit 0 of word 1, bit 1 of word 0, and so on. Each word keeps its own
   clock gate. A mux in the north strip picks the word by the low address bits.
@@ -452,6 +445,8 @@ connects everything else: decoders, clock gates, clock tree, muxes and pins. If
 a shape does not route, the strips around the core grow and it tries again, up
 to three times. If that fails or `route_timeout` runs out, you get an error that
 names the net.
+
+![The same 16 x 8 macro with all its metals, labelled: met4 power straps, met3 power buses and row lines, met2 column lines and the routed area in the west](docs/images/wiring.png)
 
 ### Power
 
@@ -478,6 +473,14 @@ sign off with them. The datasheet says which kind you have.
 
 The timing covers setup, hold and delays. There are no power tables in the
 models, and no SPICE simulation is run.
+
+### The pictures
+
+The layouts in this README were built, checked and exported with net-compiler's
+headless mode, which uses OpenLATCH for its latch arrays (`net-headless build`,
+then the `chip-image` command), and labelled afterwards. All of them passed DRC
+and LVS. Colours: green diffusion, red gates, light blue local interconnect, blue
+met1, purple met2, teal met3, orange met4.
 
 ### The source
 
