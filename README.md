@@ -515,11 +515,9 @@ models, and no SPICE simulation is run.
 
 ### The pictures
 
-The layouts in this README were built, checked and exported with net-compiler's
-headless mode, which uses OpenLATCH for its latch arrays (`net-headless build`,
-then the `chip-image` command), and labelled afterwards. All of them passed DRC
-and LVS. Colours: green diffusion, red gates, light blue local interconnect, blue
-met1, purple met2, teal met3, orange met4.
+The layouts in this README are drawn from OpenLATCH's GDS files and labelled
+afterwards. All of them passed DRC and LVS. Colours: green diffusion, red gates,
+light blue local interconnect, blue met1, purple met2, teal met3, orange met4.
 
 ### The source
 
@@ -602,8 +600,8 @@ let def = built.layout.def();
 
 `openlatch::job::files` gives every input of the checking job, and
 `openlatch::job::check_script` the script that runs it. A `job::Host` sets the
-names that appear in them. net-compiler uses OpenLATCH this way. The layout is
-deterministic: the same `Spec` always gives the same bytes.
+names that appear in them. The layout is deterministic: the same `Spec` always
+gives the same bytes.
 
 ## Tests
 
