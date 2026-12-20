@@ -32,6 +32,9 @@ Its shape:
       --words_per_row N           1, 2, 4 or 8 (default: the squarest)
       --rows_per_word N           1, 2 or 4 (default 1)
       --rotate DIR                none, cw or ccw
+      --pin_edge EDGE             every pin on one edge: south, north, west or
+                                  east (default none: controls west, write
+                                  data south, read data north)
 
 Technology and corners:
   -t, --tech, --tech_name NAME    technology (sky130)
@@ -122,7 +125,7 @@ fn value(flag: &str, option: &str, s: &str) -> Result<Value, String> {
     let items = || s.split(',').map(str::trim).filter(|i| !i.is_empty());
     let numbers = || items().map(|i| number(flag, i)).collect::<Result<_, _>>().map(Value::List);
     match option {
-        "tech_name" | "rotate" | "output_path" | "output_name" => Ok(Value::Str(s.into())),
+        "tech_name" | "rotate" | "pin_edge" | "output_path" | "output_name" => Ok(Value::Str(s.into())),
         "process_corners" => Ok(Value::List(items().map(|i| Value::Str(i.into())).collect())),
         "supply_voltages" | "temperatures" => numbers(),
         "use_specified_corners" => items()

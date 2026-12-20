@@ -261,6 +261,31 @@ impl Layout {
                     }
                 }
             }
+            // A fill can leave a notch of its own against another pad, over
+            // a narrower overlap; it is filled where a third pad runs flush
+            // along the gap's side (a pad half over a wire's end, say), so
+            // the filled gap is part of that pad's width.
+            let n = pads.len();
+            pads.extend(fills.iter().copied());
+            // (Not where metal already covers the gap.)
+            let flush = |f: (i64, i64, i64, i64)| {
+                pads.iter().any(|p| (p.2 == f.0 || p.0 == f.2) && p.1 <= f.1 && p.3 >= f.3 || (p.3 == f.1 || p.1 == f.3) && p.0 <= f.0 && p.2 >= f.2)
+                    && !pads.iter().any(|p| p.0 < f.2 && p.2 > f.0 && p.1 < f.3 && p.3 > f.1)
+            };
+            for (i, a) in pads.iter().enumerate().skip(n) {
+                for b in &pads[..i] {
+                    let (lo, hi) = if a.1 <= b.1 { (a, b) } else { (b, a) };
+                    let (ox0, ox1) = (lo.0.max(hi.0), lo.2.min(hi.2));
+                    if ox1 > ox0 && ox1 - ox0 < min_w && hi.1 > lo.3 && hi.1 - lo.3 < min_w && flush((ox0, lo.3, ox1, hi.1)) {
+                        fills.push((ox0, lo.3, ox1, hi.1));
+                    }
+                    let (lt, rt) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+                    let (oy0, oy1) = (lt.1.max(rt.1), lt.3.min(rt.3));
+                    if oy1 > oy0 && oy1 - oy0 < min_w && rt.0 > lt.2 && rt.0 - lt.2 < min_w && flush((lt.2, oy0, rt.0, oy1)) {
+                        fills.push((lt.2, oy0, rt.0, oy1));
+                    }
+                }
+            }
             fills.sort();
             fills.dedup();
             net.shapes.extend(fills.into_iter().map(|r| Shape::Rect(layer, r)));
@@ -323,6 +348,47 @@ impl Layout {
             }
         }
         self.die = (h, w);
+    }
+
+    /// Mirrors the finished layout top to bottom: cells change between N and
+    /// FS, and the layout's own vias mirror (the tech LEF's are symmetric).
+    /// Before [`Layout::turn`], if both.
+    pub fn flip(&mut self) {
+        let h = self.die.1;
+        let pt = |(x, y): (i64, i64)| (x, h - y);
+        let rect = |(x0, y0, x1, y1): (i64, i64, i64, i64)| (x0, h - y1, x1, h - y0);
+        let shape = |sh: &Shape| match *sh {
+            Shape::Wire(l, a, b) => Shape::Wire(l, pt(a), pt(b)),
+            Shape::Via(l, v, p) => Shape::Via(l, v, pt(p)),
+            Shape::Rect(l, r) => Shape::Rect(l, rect(r)),
+        };
+        for i in &mut self.insts {
+            i.y = h - i.y - ROW;
+            i.orient = match i.orient {
+                Orient::N => Orient::FS,
+                Orient::FS => Orient::N,
+                o => panic!("a turned layout is not flipped ({o:?})"),
+            };
+        }
+        for n in self.nets.values_mut() {
+            n.shapes = n.shapes.iter().map(shape).collect();
+        }
+        for v in self.power.values_mut() {
+            *v = v.iter().map(shape).collect();
+        }
+        for p in &mut self.pins {
+            p.rect = rect(p.rect);
+        }
+        for v in self.vias.values_mut() {
+            for r in &mut v.rects {
+                r.2 = (r.2.0, -r.2.3, r.2.2, -r.2.1);
+            }
+        }
+    }
+
+    /// A rectangle as [`Layout::flip`] moves it.
+    pub fn flipped_rect(die: (i64, i64), (x0, y0, x1, y1): (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
+        (x0, die.1 - y1, x1, die.1 - y0)
     }
 
     /// A rectangle as [`Layout::turn`] moves it (die before the turn).

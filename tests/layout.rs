@@ -96,6 +96,30 @@ fn turning_swaps_the_sides() {
     }
 }
 
+/// Every pin on one edge: no bigger than the usual layout, pins at the
+/// edge asked for, north mirrored from south and west/east turned.
+#[test]
+fn every_pin_can_be_on_one_edge() {
+    let base = Spec { reads: read_names(2), sync_read: true, ..Spec::new("edge", 12, 24) };
+    let flat = made(base.clone());
+    for (turn, flip, edge) in [(0, false, "south"), (0, true, "north"), (1, false, "west"), (3, false, "east")] {
+        let b = made(Spec { one_edge: true, turn, flip, ..base.clone() });
+        let (w, h) = b.layout.die;
+        let (across, up) = if turn == 0 { (w, h) } else { (h, w) };
+        assert!(across == flat.layout.die.0 && up <= flat.layout.die.1, "{edge}: {:?} against {:?}", b.layout.die, flat.layout.die);
+        for p in b.layout.pins.iter().filter(|p| p.power.is_none()) {
+            let (x0, y0, x1, y1) = p.rect;
+            let on = match edge {
+                "south" => y0 == 0,
+                "north" => y1 == h,
+                "west" => x0 == 0,
+                _ => x1 == w,
+            };
+            assert!(on, "{edge}: {} at {:?}", p.name, p.rect);
+        }
+    }
+}
+
 #[test]
 fn layouts_do_not_change_from_run_to_run() {
     let spec = Spec::new("same", 12, 20);

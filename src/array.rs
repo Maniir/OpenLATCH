@@ -16,7 +16,9 @@
 //! write decode gate, clock gate and read select drivers; a south strip with
 //! the write data flops under their columns, the address predecoders and the
 //! clock buffers; a north strip with the read muxes, output inverters and the
-//! optional read flops. Power: met1 rails, met2 stripes in the tap columns,
+//! optional read flops. With every pin on one edge (`one_edge`), the read
+//! logic joins the south strip and the bit lines run down to it, and the
+//! controls and addresses come in on the south edge too. Power: met1 rails, met2 stripes in the tap columns,
 //! met3 buses in an empty row on each side of the core, met4 straps that are
 //! the macro's power pins.
 
@@ -40,13 +42,19 @@ pub struct Spec {
     /// Turn the finished macro a quarter: 0 none, 1 clockwise, 3
     /// counterclockwise.
     pub turn: u8,
+    /// Every pin on the south edge: the read logic moves south beside the
+    /// write flops, and the controls and addresses come in there too.
+    pub one_edge: bool,
+    /// Mirror the macro top to bottom (before turning it): south pins go
+    /// north.
+    pub flip: bool,
 }
 
 impl Spec {
     /// One combinational read port, with the words per row picked for the
     /// squarest macro.
     pub fn new(name: impl Into<String>, width: u32, depth: u32) -> Spec {
-        Spec { name: name.into(), width, depth, reads: read_names(1), sync_read: false, words_per_row: None, fold: 1, turn: 0 }
+        Spec { name: name.into(), width, depth, reads: read_names(1), sync_read: false, words_per_row: None, fold: 1, turn: 0, one_edge: false, flip: false }
     }
 }
 
@@ -340,6 +348,11 @@ pub fn build(spec: &Spec, timeout: std::time::Duration) -> Result<Built, String>
             Err(e) => last = e,
         }
     }
+    // Turned, nothing crosses the power rows on met4: with every pin on
+    // one edge, a crowded west strip has nowhere to go.
+    if spec.one_edge && spec.turn != 0 && crowded && last.contains("routing failed") {
+        last += "; with every pin on the west or east edge, fewer words per row (or the south or north edge) leave the routing more room";
+    }
     Err(last)
 }
 
@@ -414,6 +427,8 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
     let mux_cells_per_bit: i64 = if mux_in == 1 { 3 } else { (mux_in - 1) * 9 + 3 };
     let per_bit = (mux_cells_per_bit + if spec.sync_read { 16 } else { 0 }) * ports as i64;
     let north_rows = usize::from(!tight) + ((per_bit * SITE * i64::from(w) + core_w - 1) / core_w) as usize + grow as usize;
+    // One edge: the read logic is in the south strip too.
+    let (south_rows, north_rows) = if spec.one_edge { (south_rows + north_rows, 0) } else { (south_rows, north_rows) };
     let band_s = south_rows;
     // A turned macro's power straps run along the bus rows on met4, so
     // nothing crosses those rows on met4: lines between banks get a free
@@ -636,8 +651,14 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
         for p in 0..ports {
             let bx = x + LATCH_SITES * SITE + p as i64 * EINV_SITES * SITE + 1150;
             let bl = format!("nc_bl_{p}_{c}_{g}{}", bk.blsfx);
-            cx.l.wire(&bl, Layer::Met2, (bx, core_y0 + 400), (bx, y_above));
-            cx.term(&bl, Term::Node(Layer::Met2, bx, y_above));
+            if spec.one_edge {
+                // Down to the read logic, south.
+                cx.l.wire(&bl, Layer::Met2, (bx, y_below), (bx, core_y1 - 400));
+                cx.term(&bl, Term::Node(Layer::Met2, bx, y_below));
+            } else {
+                cx.l.wire(&bl, Layer::Met2, (bx, core_y0 + 400), (bx, y_above));
+                cx.term(&bl, Term::Node(Layer::Met2, bx, y_above));
+            }
         }
     }
 
@@ -855,7 +876,7 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
     }
 
     // ---- North strip: read muxes, output inverters, read flops ----
-    let north: Vec<usize> = (north0..n_rows).collect();
+    let north: Vec<usize> = if spec.one_edge { south.clone() } else { (north0..n_rows).collect() };
     let mut read_flops = Vec::new();
     for (p, (a, data)) in spec.reads.iter().enumerate() {
         // Select bits buffered once per port.
@@ -945,11 +966,13 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
     cx.pin(root, "X", "nc_ckroot");
 
     // ---- Pins ----
-    let mut west_pins: Vec<String> = vec!["clk".into(), "write_enable".into()];
-    west_pins.extend((0..abits).map(wa));
+    let mut control_pins: Vec<String> = vec!["clk".into(), "write_enable".into()];
+    control_pins.extend((0..abits).map(wa));
     for (a, _) in &spec.reads {
-        west_pins.extend((0..abits).map(|b| format!("{a}[{b}]")));
+        control_pins.extend((0..abits).map(|b| format!("{a}[{b}]")));
     }
+    // With every pin south, the controls are placed with the data pins.
+    let west_pins: Vec<String> = if spec.one_edge { Vec::new() } else { control_pins.clone() };
     // A west pin is the whole stub across the edge strip, and the strip is
     // free of everything else on met3 and met4 (LEF and router), at least
     // 0.5 µm past the pin end: a parent wire or via lands on it without
@@ -998,10 +1021,10 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
     // A pin never shares a track with a power stripe (its end vias sit at
     // the first and last row boundary) or with another pin of its edge.
     let stripe_xs: Vec<i64> = tap_xs.iter().map(|&x| x + layout::TRACK_X0).collect();
-    let free_track = |want: i64, used: &mut BTreeSet<i64>| {
-        let x = (0..8i64).flat_map(|d| [want + d * SITE, want - d * SITE]).find(|x| !stripe_xs.contains(x) && !used.contains(x) && *x > x_strip && *x < die.0 - SITE).unwrap_or(want);
+    let free_track = |want: i64, used: &mut BTreeSet<i64>| -> Result<i64, String> {
+        let x = (0..tile_sites.max(8)).flat_map(|d| [want + d * SITE, want - d * SITE]).find(|x| !stripe_xs.contains(x) && !used.contains(x) && *x > x_strip && *x < die.0 - SITE).ok_or("no free track for a pin")?;
         used.insert(x);
-        x
+        Ok(x)
     };
     let (mut used_s, mut used_n) = (BTreeSet::new(), BTreeSet::new());
     let nf = i64::from(f);
@@ -1009,7 +1032,7 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
         let mid = col_mid(c);
         // The banks' bits of one column side by side, two tracks apart.
         let bank = i64::from(c / wb);
-        let xs = free_track(snap_track(mid) + (2 * bank - nf + 1) * SITE, &mut used_s);
+        let xs = free_track(snap_track(mid) + (2 * bank - nf + 1) * SITE, &mut used_s)?;
         let n = format!("write_data[{c}]");
         // The pin stays 0.5 µm inside the edge strip (free on met2 and met3);
         // its stub reaches the router two tracks past the strip.
@@ -1018,11 +1041,38 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
         cx.term(&n, Term::Node(Layer::Met2, xs, y_s));
         for (p, (_, data)) in spec.reads.iter().enumerate() {
             let i = bank * ports as i64 + p as i64;
-            let xn = free_track(snap_track(mid) + (i * 2 - nf * ports as i64 + 1) * SITE, &mut used_n);
             let n = format!("{data}[{c}]");
+            if spec.one_edge {
+                // Beside the write data pin, every second track.
+                let xn = free_track(xs + (2 * i + 2) * SITE, &mut used_s)?;
+                cx.l.pins.push(Pin { name: n.clone(), dir: Dir::Output, layer: Layer::Met2, rect: (xn - 140, 0, xn + 140, PIN_LEN), power: None });
+                cx.l.wire(&n, Layer::Met2, (xn, 70), (xn, y_s));
+                cx.term(&n, Term::Node(Layer::Met2, xn, y_s));
+                continue;
+            }
+            let xn = free_track(snap_track(mid) + (i * 2 - nf * ports as i64 + 1) * SITE, &mut used_n)?;
             cx.l.pins.push(Pin { name: n.clone(), dir: Dir::Output, layer: Layer::Met2, rect: (xn - 140, die.1 - PIN_LEN, xn + 140, die.1), power: None });
             cx.l.wire(&n, Layer::Met2, (xn, y_n), (xn, die.1 - 70));
             cx.term(&n, Term::Node(Layer::Met2, xn, y_n));
+        }
+    }
+
+    if spec.one_edge {
+        // The controls from the west end, on tracks with a free track
+        // either side, between the data pins where the west strip is full.
+        let mut x = snap_track(x_strip) + SITE;
+        for n in &control_pins {
+            while stripe_xs.contains(&x) || (-1..=1).any(|d| used_s.contains(&(x + d * SITE))) {
+                x += SITE;
+            }
+            if x >= die.0 - SITE {
+                return Err("too many pins for the south edge".into());
+            }
+            used_s.insert(x);
+            cx.l.pins.push(Pin { name: n.clone(), dir: Dir::Input, layer: Layer::Met2, rect: (x - 140, 0, x + 140, PIN_LEN), power: None });
+            cx.l.wire(n, Layer::Met2, (x, 70), (x, y_s));
+            cx.term(n, Term::Node(Layer::Met2, x, y_s));
+            x += 2 * SITE;
         }
     }
 
@@ -1133,7 +1183,10 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
     }
     // Edge strips with pins stay free of other wiring on the pins' layer.
     let edge = 1500;
-    let edge_free = vec![
+    let edge_free = if spec.one_edge {
+        vec![(Layer::Met2, (0, 0, die.0, edge)), (Layer::Met3, (0, 0, die.0, edge))]
+    } else {
+        vec![
         (Layer::Met2, (0, 0, die.0, edge)),
         (Layer::Met2, (0, die.1 - edge, die.0, die.1)),
         (Layer::Met3, (0, 0, x_strip, die.1)),
@@ -1141,7 +1194,8 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
         // Above the south and north met2 pins: room for a via2.
         (Layer::Met3, (0, 0, die.0, edge)),
         (Layer::Met3, (0, die.1 - edge, die.0, die.1)),
-    ];
+    ]
+    };
     for (l, r) in &edge_free {
         router.block(*l, *r);
     }
@@ -1185,6 +1239,10 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
     }
 
     let mut edge_free = edge_free;
+    if spec.flip {
+        edge_free = edge_free.into_iter().map(|(l, r)| (l, Layout::flipped_rect(cx.l.die, r))).collect();
+        cx.l.flip();
+    }
     if turned {
         let cw = spec.turn == 1;
         edge_free = edge_free.into_iter().map(|(l, r)| (l, Layout::turned_rect(cx.l.die, cw, r))).collect();

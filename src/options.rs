@@ -24,6 +24,10 @@ pub struct Options {
     pub rows_per_word: u32,
     /// `none`, `cw` or `ccw`: turn the finished macro a quarter.
     pub rotate: String,
+    /// `none` (controls and addresses west, write data south, read data
+    /// north), or the one edge every pin is on: `south`, `north`, `west` or
+    /// `east`.
+    pub pin_edge: String,
 
     // ---- Technology and corners ----
     pub tech_name: String,
@@ -72,6 +76,7 @@ impl Default for Options {
             words_per_row: None,
             rows_per_word: 1,
             rotate: "none".into(),
+            pin_edge: "none".into(),
             tech_name: "sky130".into(),
             nominal_corner_only: false,
             process_corners: Vec::new(),
@@ -191,6 +196,7 @@ impl Options {
                 "words_per_row" => self.words_per_row = if *v == Value::None { None } else { Some(uint(n, v)?) },
                 "rows_per_word" => self.rows_per_word = uint(n, v)?,
                 "rotate" => self.rotate = text(n, v)?,
+                "pin_edge" => self.pin_edge = text(n, v)?,
                 "tech_name" => self.tech_name = text(n, v)?,
                 "nominal_corner_only" => self.nominal_corner_only = boolean(n, v)?,
                 "process_corners" => self.process_corners = list(n, v, text)?,
@@ -262,6 +268,12 @@ impl Options {
         if !["none", "cw", "ccw"].contains(&self.rotate.as_str()) {
             return Err(format!("rotate is \"none\", \"cw\" or \"ccw\", not \"{}\"", self.rotate));
         }
+        if !["none", "south", "north", "west", "east"].contains(&self.pin_edge.as_str()) {
+            return Err(format!("pin_edge is \"none\", \"south\", \"north\", \"west\" or \"east\", not \"{}\"", self.pin_edge));
+        }
+        if self.pin_edge != "none" && self.rotate != "none" {
+            return Err("pin_edge picks the macro's rotation itself: leave rotate out".into());
+        }
         if self.clock_period <= 0.0 {
             return Err("clock_period must be more than 0 ns".into());
         }
@@ -288,11 +300,15 @@ impl Options {
             sync_read: self.sync_read,
             words_per_row: self.words_per_row,
             fold: self.rows_per_word,
-            turn: match self.rotate.as_str() {
-                "cw" => 1,
-                "ccw" => 3,
+            // One edge: laid out with every pin south, then mirrored or
+            // turned; a clockwise turn takes the south edge west.
+            turn: match (self.rotate.as_str(), self.pin_edge.as_str()) {
+                ("cw", _) | (_, "west") => 1,
+                ("ccw", _) | (_, "east") => 3,
                 _ => 0,
             },
+            one_edge: self.pin_edge != "none",
+            flip: self.pin_edge == "north",
         }
     }
 
@@ -317,6 +333,7 @@ impl Options {
             ("words_per_row", opt(self.words_per_row)),
             ("rows_per_word", int(self.rows_per_word)),
             ("rotate", s(&self.rotate)),
+            ("pin_edge", s(&self.pin_edge)),
             ("tech_name", s(&self.tech_name)),
             ("nominal_corner_only", Value::Bool(self.nominal_corner_only)),
             ("process_corners", Value::List(self.process_corners.iter().map(s).collect())),

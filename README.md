@@ -274,6 +274,7 @@ These change the macro's outline, never its behaviour.
 | `words_per_row` | `None` | 1, 2, 4 or 8 words side by side in a row: wider and shorter. `None` picks the squarest |
 | `rows_per_word` | 1 | 1, 2 or 4: each word folded over that many rows, narrower and taller. Not with `words_per_row` |
 | `rotate` | `"none"` | `"cw"` or `"ccw"`: turn the finished macro a quarter |
+| `pin_edge` | `"none"` | `"south"`, `"north"`, `"west"` or `"east"`: every pin on that one edge (see [One pin edge](#one-pin-edge)); not with `rotate` |
 
 ### Corners
 
@@ -354,6 +355,25 @@ With more than one read port the read pins are numbered: `read_addr0`,
 `read_data0`, `read_addr1`, ... `rotate = "cw"` moves west pins to the north
 edge, south to west and north to east; `"ccw"` moves west to south, south to
 east and north to west.
+
+### One pin edge
+
+`pin_edge = "south"` (or `--pin_edge south`) puts every pin on the south
+edge: clock, write enable and addresses at the west end, then each bit's write
+data and read data side by side at its column. The macro can sit flush against
+a wall of its block with all its pins facing the logic in the middle, the way
+memories sit in the die photos of large chips.
+
+The read muxes, output inverters and read flops move from the north strip down
+beside the write data flops, and the bit lines run down to them. The macro
+keeps its size: the rows that held the read logic in the north move to the
+south.
+
+`"north"` is that layout mirrored top to bottom. `"west"` is it turned a
+quarter clockwise and `"east"` counterclockwise, so `pin_edge` does not go
+with `rotate`. Turned, nothing may cross the power rows on met4, and at four
+words per row the west strip has no room left to route: use fewer words per
+row with `"west"` and `"east"`, or `"south"` and `"north"`.
 
 To the logic around it the array behaves like a flip-flop memory:
 
@@ -475,6 +495,8 @@ of the worst setup slack.
   mux picks the segment by the high address bits.
 - **`rotate`** turns the finished layout, then redraws the power straps
   vertically.
+- **`pin_edge`** moves the read logic south and every pin to the south edge,
+  then mirrors (north) or turns (west, east) the layout.
 
 ### Routing
 
@@ -541,6 +563,7 @@ Run with `--no_gds` to see a size, then change one option at a time.
 - **Too wide and flat** (wide words, few words): `rows_per_word = 2` or `4`.
 - **Too tall and narrow** (many words): `words_per_row = 2` or `4`.
 - **Pins on the wrong sides, or the wrong way round for the slot:** `rotate`.
+- **Against a wall, all pins facing in:** `pin_edge`.
 - **Reads too slow:** `sync_read = True`, or fewer rows. Delay grows with the
   rows and with the width, because the select line crosses the whole row.
 

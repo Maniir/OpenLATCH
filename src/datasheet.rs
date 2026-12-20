@@ -28,12 +28,19 @@ pub fn html(opts: &Options, spec: &Spec, b: &Built, corners: &[Corner], r: &Resu
         row("Rows", format!("{}, {} words per row{}", b.rows, b.k, if spec.fold > 1 { format!(", {} rows per word", spec.fold) } else { String::new() })),
         row("Cells", format!("{} latches, {} clock gates, {} flops, {} others", n.latches, n.clock_gates, n.flops, n.other)),
     ];
-    if spec.turn != 0 {
+    if opts.pin_edge != "none" {
+        facts.push(row("Pins", format!("all on the {} edge", opts.pin_edge)));
+    } else if spec.turn != 0 {
         facts.push(row("Rotation", opts.rotate.clone()));
     }
     let checks = [row("DRC (Magic)", count(r.drc)), row("LVS (Netgen)", count(r.lvs)), row(&format!("Worst setup slack inside, at {} ns", opts.clock_period), slack(r.setup)), row("Worst hold slack inside", slack(r.hold))];
-    // Edges the pins are on, as the macro is turned.
-    let edge = |e: usize| ["west", "north", "east", "south"][(e + usize::from(spec.turn)) % 4];
+    // Edges the pins are on, as the macro is laid out (one edge: all south),
+    // mirrored and turned.
+    let edge = |e: usize| {
+        let e = if spec.one_edge { 3 } else { e };
+        let e = if spec.flip && e % 2 == 1 { 4 - e } else { e };
+        ["west", "north", "east", "south"][(e + usize::from(spec.turn)) % 4]
+    };
     let abits = index_bits(spec.depth);
     let pin = |n: &str, d: &str, bits: u32, e: usize, what: &str| vec![n.to_string(), d.into(), bits.to_string(), edge(e).into(), what.into()];
     let mut pins = vec![
