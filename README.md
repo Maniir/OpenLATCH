@@ -360,9 +360,9 @@ east and north to west.
 
 `pin_edge = "south"` (or `--pin_edge south`) puts every pin on the south
 edge: clock, write enable and addresses at the west end, then each bit's write
-data and read data side by side at its column. The macro can sit flush against
-a wall of its block with all its pins facing the logic in the middle, the way
-memories sit in the die photos of large chips.
+data and read data side by side at its column. The macro can then be placed
+against the edge of its parent block with every pin facing the logic it
+serves.
 
 ![The same 16-word, 8-bit array three ways: as it comes, with read data north, write data south and the controls west; with pin_edge = "south", where the read outputs sit beside the write flops and every pin is on the south edge; and with pin_edge = "west", the same layout turned](docs/images/pinedge.png)
 
