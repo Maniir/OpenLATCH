@@ -1,2 +1,599 @@
 # OpenLATCH
-Latch Array Generator for SKY130 PDK
+
+A latch-array memory compiler for the SKY130 PDK. You give it a short config
+file; it gives you a hard macro: GDS, LEF, Liberty timing models, Verilog,
+SPICE and a datasheet, checked with Magic (DRC) and Netgen (LVS) and timed with
+OpenROAD.
+
+It is to small memories what [OpenRAM](https://github.com/VLSIDA/OpenRAM) is to
+large ones, and it is used the same way: Python-style config files, the same
+option names, the same kinds of output file. There is no GUI.
+
+```sh
+openlatch macros/latch_configs/example_sky130_16x32.py
+```
+
+**Contents:**
+[When to use it](#when-to-use-a-latch-array) ·
+[Install](#install) ·
+[Quick start](#quick-start) ·
+[Command line](#command-line) ·
+[Config files](#config-files) ·
+[Output files](#output-files) ·
+[The memory](#the-memory-pins-and-timing) ·
+[Using a macro](#using-a-macro-in-a-chip) ·
+[How it works](#how-it-works) ·
+[Choosing a shape](#choosing-a-shape) ·
+[Differences from OpenRAM](#differences-from-openram) ·
+[Library](#using-openlatch-as-a-library) ·
+[Tests](#tests) ·
+[Troubleshooting](#troubleshooting)
+
+## When to use a latch array
+
+Between flip-flops and an SRAM there is a size, roughly 8 to 64 words, where
+flip-flops take too much area and an SRAM's fixed overhead (sense amplifiers,
+decoders, replica bit lines) does not pay off. A latch array keeps each bit in a
+standard-cell latch, placed in a regular grid with tristate read lines.
+
+- It is built only from `sky130_fd_sc_hd` standard cells, so it needs no special
+  bit cell or special DRC rules.
+- Any word size, and any number of words (not only powers of two).
+- One write port and one or more read ports, combinational or registered.
+- It takes about 24 to 35 µm² per bit from about 512 bits up with one read port.
+
+For many kilobits in one port, an SRAM is smaller. For several write ports,
+you need a different structure.
+
+The example configs, as built (DRC and LVS clean):
+
+| Config | Words x bits | Reads | Size, µm | µm² per bit | Slowest read, TT / SS | Run time |
+|---|---|---|---|---|---|---|
+| `sky130_latch_1w1r_8x16` | 16 x 8 | 1, registered | 101.66 x 65.28 | 51.8 | 0.85 / 1.74 ns after clk | 22 s |
+| `example_sky130_16x32` | 16 x 32 | 1 | 287.96 x 62.56 | 35.2 | 1.92 / 4.01 ns | 32 s |
+| `sky130_latch_1w1r_64x16_folded` | 16 x 64 | 1 | 116.96 x 287.96 | 32.9 | 2.48 / 5.07 ns | 35 s |
+| `sky130_latch_1w2r_32x32` | 32 x 32 | 2 | 364.78 x 111.52 | 39.7 | 3.10 / 6.34 ns | 63 s |
+| `sky130_latch_1w1r_16x128` | 128 x 16 | 1 | 307.74 x 198.56 | 29.8 | 4.73 / 9.25 ns | 63 s |
+
+Reads are from `read_addr` to `read_data` at a load of about 0.04 pF (TT) and 0.06 pF
+(SS). TT is 1.8 V, 25 °C; SS is 1.6 V, 100 °C.
+Run times are with all five running at once on one PC.
+
+## Install
+
+### 1. The compiler
+
+You need Rust 1.85 or newer (<https://rustup.rs>). OpenLATCH has no other
+dependencies.
+
+```sh
+git clone https://github.com/maniir/OpenLATCH.git
+cd OpenLATCH
+cargo build --release          # target/release/openlatch
+cargo install --path .         # optional: puts openlatch on your PATH
+```
+
+That is enough to lay a macro out and write every view except the GDS
+(`--no_gds`).
+
+### 2. The tools
+
+The GDS, the checks and the real timing models come from outside tools:
+
+| Tool | Used for |
+|---|---|
+| Magic | GDS, DRC, netlist extraction |
+| Netgen | LVS |
+| OpenROAD | Parasitic extraction and timing models |
+| Python 3 | Collecting reports |
+
+OpenLATCH looks for them in this order:
+
+1. **On your `PATH`.**
+2. **In LibreLane's Nix shell.** If a tool is missing and you have
+   [LibreLane](https://github.com/librelane/librelane) cloned in `~/librelane`
+   with Nix installed, OpenLATCH runs everything inside its shell. Set
+   `LIBRELANE_HOME` if it is somewhere else, or `use_nix = False` in the config
+   to turn this off.
+
+### 3. The PDK
+
+A `sky130A` folder with `sky130_fd_sc_hd`, as `ciel` (LibreLane's PDK manager)
+or `volare` installs it. OpenLATCH looks in `$OPENLATCH_PDK_ROOT`, `~/.ciel`,
+`~/.volare` and `$PDK_ROOT`, in that order. The variable names the folder that
+*holds* `sky130A`.
+
+### On Windows
+
+`openlatch.exe` runs natively and runs the tools through WSL, in your default
+distribution. Install the tools and the PDK inside WSL. `OPENLATCH_PDK_ROOT`,
+`PDK_ROOT`, `LIBRELANE_HOME` and `OPENLATCH_TMP` are passed on as they are, so
+give them WSL paths.
+
+> **What has been tested:** the compiler as a Windows program, with Magic,
+> Netgen and OpenROAD from LibreLane's Nix shell in WSL (Ubuntu 24.04). The code
+> has a Linux path that runs the same scripts directly, but the compiler has not
+> yet been built or run on Linux or macOS.
+
+## Quick start
+
+Write `my_latch.py`:
+
+```python
+word_size = 32       # Bits
+num_words = 16
+num_r_ports = 1
+
+tech_name = "sky130"
+output_name = "my_latch"
+output_path = "macro/my_latch"
+```
+
+Build it:
+
+```sh
+openlatch my_latch.py
+```
+
+```text
+Word size: 32
+Words: 16
+R/W ports: 0, R-only ports: 1, W-only ports: 1
+Words per row: 1 (picked)
+Corners: (TT, 1.8 V, 25 C), (SS, 1.6 V, 100 C), (FF, 1.95 V, -40 C)
+** Placement and routing: 0.1 seconds
+Macro: 287.96 x 62.56 um, 35.2 um2 per bit
+Cells: 512 latches, 16 clock gates, 32 flops, 605 others
+...
+DRC: clean
+LVS: clean
+Timing at 10 ns: worst setup slack 4.080 ns, worst hold slack 5.061 ns
+** End: 31.8 seconds
+```
+
+Everything is in `macro/my_latch/`. Open `my_latch.html` for the datasheet.
+
+To try shapes quickly, leave the tools out. This takes well under a second for
+small arrays and tells you the exact size:
+
+```sh
+openlatch --no_gds my_latch.py
+```
+
+The exit code is 0 only when the macro was built and every check that ran is
+clean, so it works in a Makefile or CI.
+
+### The example macros
+
+`macros/` is laid out like OpenRAM's:
+
+```sh
+cd macros
+make configs                                     # list them
+make sky130_latch_1w2r_32x32                     # build one
+make                                             # build all
+make OPENLATCH_OPTS="-n" example_sky130_16x32    # pass options
+```
+
+## Command line
+
+```text
+openlatch [options] <config file>
+```
+
+The `.py` may be left off. Options win over the config file.
+
+| Option | Meaning |
+|---|---|
+| `-h`, `--help` | Show the help |
+| `--version` | Show the version |
+| `-o`, `--output NAME` | Macro name and base name of the files (`output_name`) |
+| `-p`, `--outpath PATH` | Output folder (`output_path`) |
+| `-n`, `--nocheck` | No DRC or LVS |
+| `-a`, `--analytical` | Estimate the timing instead of characterizing it |
+| `-c`, `--characterize` | Characterize with OpenROAD (the default) |
+| `--netlist_only` | Netlists and models only, no layout files |
+| `--no_gds` | Run no outside tools: no GDS, no checks, estimated timing |
+| `-j`, `--threads N` | Tool processes at once: DRC stripes, timing corners (default: one per core) |
+| `-t`, `--tech NAME` | Technology; only `sky130` |
+| `-k`, `--keeptemp` | Keep the temporary folder |
+| `-v`, `--verbose` | Show the tools' output too |
+
+## Config files
+
+A config is a file of Python assignments. OpenLATCH reads it itself, without
+running Python, and understands what OpenRAM configs use: strings, numbers,
+`True`/`False`/`None`, lists and tuples, arithmetic, f-strings, `.format(...)`,
+`.format(**locals())`, comments and docstrings, `import` lines (ignored) and
+`from my_common import *` for a file beside it. Anything else, such as an `if`,
+is an error with its line number, never skipped.
+
+Relative output paths are relative to where you run the command.
+
+### The memory
+
+| Option | Default | Meaning |
+|---|---|---|
+| `word_size` | required | Bits per word |
+| `num_words` | required | Words, from 2; need not be a power of two |
+| `num_r_ports` | 1 | Read ports |
+| `num_w_ports` | 1 | Must be 1 |
+| `num_rw_ports` | 0 | Must be 0 |
+| `sync_read` | `False` | Register the read data: it comes one cycle after the address |
+
+### Its shape
+
+These change the macro's outline, never its behaviour.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `words_per_row` | `None` | 1, 2, 4 or 8 words side by side in a row: wider and shorter. `None` picks the squarest |
+| `rows_per_word` | 1 | 1, 2 or 4: each word folded over that many rows, narrower and taller. Not with `words_per_row` |
+| `rotate` | `"none"` | `"cw"` or `"ccw"`: turn the finished macro a quarter |
+
+### Corners
+
+| Option | Default | Meaning |
+|---|---|---|
+| `tech_name` | `"sky130"` | The only technology |
+| `process_corners` | `["TT", "SS", "FF"]` | Which processes to time |
+| `supply_voltages`, `temperatures` | sign-off corner of each process | Keep only the PDK's libraries at these voltages and temperatures |
+| `nominal_corner_only` | `False` | Only TT, 1.8 V, 25 °C |
+| `use_specified_corners` | none | An exact list, such as `[("TT", 1.8, 25), ("SS", 1.6, -40)]` |
+| `clock_period` | 10 | Period, ns, the macro's inside is timed at |
+
+Corners must be ones `sky130_fd_sc_hd` has a library for:
+
+| Process | (Voltage, temperature), the default first |
+|---|---|
+| TT | (1.8, 25), (1.8, 100) |
+| SS | (1.6, 100), (1.4, 100), (1.28, -40), (1.35, -40), (1.4, -40), (1.44, -40), (1.6, -40), (1.76, -40) |
+| FF | (1.95, -40), (1.95, 100), (1.65, 100), (1.56, -40), (1.65, -40), (1.76, -40) |
+
+### The run
+
+| Option | Default | Meaning |
+|---|---|---|
+| `output_name` | `latch_<bits>_<words>_sky130` | Macro name; must be a Verilog name |
+| `output_path` | `"."` | Output folder, made if missing |
+| `check_lvsdrc` | `True` | Run DRC and LVS (`-n` turns it off) |
+| `analytical_delay` | `False` | Estimated timing (`-a`) |
+| `netlist_only` | `False` | `--netlist_only` |
+| `write_gds` | `True` | `False` is `--no_gds` |
+| `num_threads` | `None` | `-j` |
+| `route_timeout` | 600 | Seconds the router may take before it gives up |
+| `use_nix` | `True` | Use LibreLane's Nix shell for tools not on `PATH` |
+| `keep_temp` | `False` | `-k` |
+| `verbose_level` | 0 | `-v` is 1 |
+| `print_banner` | `True` | The banner at the top of the log |
+| `output_extended_config` | `False` | Also write `NAME_extended.py` with every option's value |
+
+OpenRAM options for parts a latch array does not have, such as
+`replica_bitcell` or `route_supplies`, are accepted and have no effect. Ones
+that would change what the memory does (`write_size`, `num_banks`,
+`num_spare_rows`) are errors. A name that looks like a misspelt option gets a
+warning.
+
+## Output files
+
+| File | What it is |
+|---|---|
+| `NAME.gds` | The layout |
+| `NAME.lef` | Abstract for place and route: size, pins, blockages |
+| `NAME_TT_1p8V_25C.lib`, ... | Liberty timing model, one per corner |
+| `NAME.v` | Behavioural Verilog model, for simulation |
+| `NAME.bb.v` | Black box, for synthesis |
+| `NAME.nl.v` | Gate netlist of the layout |
+| `NAME.pnl.v` | The same with power pins |
+| `NAME.sp` | SPICE netlist the layout was made from |
+| `NAME.ext.sp` | SPICE netlist Magic extracted from the layout |
+| `NAME.def` | The placed and routed design |
+| `NAME.html` | Datasheet |
+| `NAME.json` | Area, cell count, DRC and LVS errors, slacks, with LibreLane's metric names |
+| `NAME.reports/` | Magic's DRC report and Netgen's LVS report |
+| `NAME.log` | Everything the run printed |
+| `NAME.py` | A copy of the config |
+
+## The memory: pins and timing
+
+| Pin | Direction | Bits | Edge | |
+|---|---|---|---|---|
+| `clk` | in | 1 | west | Rising edge |
+| `write_enable` | in | 1 | west | Active high |
+| `write_addr` | in | log2(words) | west | |
+| `write_data` | in | word size | south | |
+| `read_addr` | in | log2(words) | west | |
+| `read_data` | out | word size | north | |
+| `VPWR`, `VGND` | inout | 1 | met4 straps, south to north | |
+
+With more than one read port the read pins are numbered: `read_addr0`,
+`read_data0`, `read_addr1`, ... `rotate = "cw"` moves west pins to the north
+edge, south to west and north to east; `"ccw"` moves west to south, south to
+east and north to west.
+
+To the logic around it the array behaves like a flip-flop memory:
+
+```text
+clk                       ___/‾‾‾\___/‾‾‾\___/‾‾‾
+write_enable              ‾‾‾‾\___________________
+write_addr, write_data    5, D |-------------------
+read_addr                 5  (the same word all along)
+read_data                 old  | D                     combinational
+read_data                  ?   | old   | D             sync_read = True
+```
+
+- **Write.** `write_enable`, `write_addr` and `write_data` are sampled at a
+  rising clock edge. The word reads back from the next cycle on.
+- **Read.** Combinational: `read_data` follows `read_addr`. With `sync_read`
+  the data is registered at the rising edge.
+- **Reading the word being written** gives the old word at that clock edge.
+- **Out-of-range addresses**, when the number of words is not a power of two,
+  are harmless: a write changes nothing and a read gives undefined but driven
+  data.
+- **No reset.** The contents are unknown at power-up. Keep valid bits in
+  flip-flops outside.
+
+The Verilog model shows all of this with no delays. Under Verilator (which
+defines `VERILATOR`) each word is simulated as flip-flops, with the same
+behaviour at every clock edge.
+
+## Using a macro in a chip
+
+With LibreLane, list the files in the `MACROS` section of your config:
+
+```yaml
+MACROS:
+  my_latch:
+    gds: [dir::macro/my_latch/my_latch.gds]
+    lef: [dir::macro/my_latch/my_latch.lef]
+    nl:  [dir::macro/my_latch/my_latch.nl.v]
+    lib:
+      "*_tt_025C_1v80": [dir::macro/my_latch/my_latch_TT_1p8V_25C.lib]
+      "*_ss_100C_1v60": [dir::macro/my_latch/my_latch_SS_1p6V_100C.lib]
+      "*_ff_n40C_1v95": [dir::macro/my_latch/my_latch_FF_1p95V_-40C.lib]
+    instances:
+      u_mem:
+        location: [100, 100]
+        orientation: N
+```
+
+- **Power.** The `VPWR` and `VGND` pins are vertical met4 straps. A met5 grid
+  running across them connects with vias. For a rotated macro the straps still
+  run south to north. Do not turn the macro a quarter in the floorplan; use
+  `rotate`, which keeps the straps vertical.
+- **Clock.** The timing models carry the macro's clock delay in its setup, hold
+  and clock-to-output arcs. They leave out `clock_tree_path` arcs on purpose: with
+  them, clock tree synthesis above delays every flop around the macro to match it.
+- **Simulation** uses `NAME.v`; gate-level simulation uses `NAME.nl.v` with the
+  PDK's cell models.
+
+## How it works
+
+OpenLATCH places every cell and draws every wire itself. Outside tools are only
+used to write the GDS and to judge the result.
+
+### The grid
+
+```text
+            north: read_data
+     +--------+------------------------------+
+     |        |  read muxes, output drivers, |
+     |        |  read flops (sync_read)      |
+     +--------+------------------------------+  met3 power bus
+ w   | write  | bit 0    bit 1    ... bit 31 |
+ e   | decode,| [latch][tristate] ...        |  word 15
+ s   | clock  | [latch][tristate] ...        |  word 14
+ t   | gates, |   ...                        |   ...
+     | read   | [latch][tristate] ...        |  word 0
+     | selects|                              |
+     +--------+------------------------------+  met3 power bus
+     | address predecode, clock buffers,     |
+     | write data flops                      |
+     +---------------------------------------+
+            south: write_data
+```
+
+- **A bit** is one tile: a `dlxtp_1` latch and, for each read port, an `einvn_0`
+  tristate inverter beside it.
+- **A row** is a word. Its clock-gate output and one read select per port run
+  along it on met3 (and met1 when a row needs more than four lines).
+- **A column** is one bit of every word. It has a vertical met2 line for the
+  write data and a vertical met2 bit line per read port. The selected word's
+  tristate inverters drive the bit lines.
+- **West strip:** each word's write decode gate, clock gate (`dlclkp`) and read
+  select drivers.
+- **South strip:** one flip-flop per bit for the write data, the address
+  predecoders and the clock buffers.
+- **North strip:** inverters that drive `read_data`, muxes when a bit has more
+  than one bit line, and the flops of `sync_read`.
+
+When the number of rows is not a power of two, an extra row that is never
+written drives the bit lines for the unused addresses, so none of them floats.
+
+### How a write works
+
+Latches are transparent while open, so the data must stay still until they
+close. That is what the south flops are for:
+
+1. During the cycle the address is decoded. Each word's clock gate takes in its
+   enable while the clock is low.
+2. At the rising edge the flops capture `write_data`, and the clock gate of the
+   addressed word opens. All other words get no clock at all.
+3. During the high half of the clock the word's latches follow the flops.
+4. At the falling edge the latches close. The flops do not change until the next
+   rising edge, half a cycle later, which is the hold margin.
+
+So one row of flip-flops serves every word, and each bit costs a latch instead
+of a flip-flop.
+
+Timing tools report the latch inputs at a setup slack of 0 because latches
+borrow time. OpenLATCH instead reports how much borrowing is left over, as part
+of the worst setup slack.
+
+### Other shapes
+
+- **`words_per_row`** interleaves words by bit: with 2, columns hold bit 0 of
+  word 0, bit 0 of word 1, bit 1 of word 0, and so on. Each word keeps its own
+  clock gate. A mux in the north strip picks the word by the low address bits.
+- **`rows_per_word`** cuts each word into 2 or 4 slices, in banks stacked over
+  each other with an empty routing row between. It makes wide, shallow arrays
+  squarer.
+- **Segments.** A bit line spans at most 64 rows. Deeper arrays are cut
+  automatically into 2, 4 or 8 stacked segments with their own bit lines, and a
+  mux picks the segment by the high address bits.
+- **`rotate`** turns the finished layout, then redraws the power straps
+  vertically.
+
+### Routing
+
+The grid's own wires (row lines, data lines, bit lines) are drawn by
+construction. A negotiated-congestion router (PathFinder) on met2 to met4
+connects everything else: decoders, clock gates, clock tree, muxes and pins. If
+a shape does not route, the strips around the core grow and it tries again, up
+to three times. If that fails or `route_timeout` runs out, you get an error that
+names the net.
+
+### Power
+
+met1 rails run along the rows, as in any standard-cell block. met2 stripes in
+the well-tap columns tie them together. Two met3 buses, near the south and north
+edges, collect the stripes, and met4 straps from south to north are the macro's
+power pins.
+
+### Checks
+
+| Step | Tool | Notes |
+|---|---|---|
+| DRC | Magic, full rules | In horizontal stripes of about 60 µm, each read with a halo and run side by side |
+| GDS, extraction | Magic | |
+| LVS | Netgen | Extracted layout against the generated netlist |
+| Parasitics | OpenROAD (OpenRCX) | Nominal corner rules |
+| Timing | OpenROAD (OpenSTA) | With the clock as laid out, not ideal |
+| Timing models | OpenROAD | One run per corner, `write_timing_model` |
+
+With `-a`, `--no_gds` or `--netlist_only` the `.lib` files are estimates from the
+number of rows, words and bits. They are for planning only: setup is
+pessimistic, but hold can come out slightly shorter than the real value. Do not
+sign off with them. The datasheet says which kind you have.
+
+The timing covers setup, hold and delays. There are no power tables in the
+models, and no SPICE simulation is run.
+
+### The source
+
+| File | Job |
+|---|---|
+| `src/main.rs` | Command line |
+| `src/config.rs`, `src/options.rs` | Config files; every option, default and corner |
+| `src/compiler.rs` | One run, from options to output files |
+| `src/array.rs` | The array: shape, placement, grid wiring, netlist, power |
+| `src/router.rs` | The router |
+| `src/cells.rs` | The standard cells used: sizes and pin positions |
+| `src/layout.rs` | Shapes, and the DEF, LEF, Verilog and SPICE writers |
+| `src/verilog.rs`, `src/liberty.rs`, `src/datasheet.rs` | Model, estimates, datasheet |
+| `src/job.rs`, `src/check.sh` | The job for Magic, Netgen and OpenROAD |
+| `src/verify.rs` | Finds the tools (`PATH`, Nix, WSL) and runs the job |
+
+## Choosing a shape
+
+Run with `--no_gds` to see a size, then change one option at a time.
+
+- **Too wide and flat** (wide words, few words): `rows_per_word = 2` or `4`.
+- **Too tall and narrow** (many words): `words_per_row = 2` or `4`.
+- **Pins on the wrong sides, or the wrong way round for the slot:** `rotate`.
+- **Reads too slow:** `sync_read = True`, or fewer rows. Delay grows with the
+  rows and with the width, because the select line crosses the whole row.
+
+Limits:
+
+| | |
+|---|---|
+| Rows (`num_words / words_per_row`) | 2 to 512 |
+| `num_words` with `rows_per_word` above 1 | 2 to 64 |
+| `words_per_row` + `num_r_ports` (or 1 + `num_r_ports`) | at most 6 |
+| `rows_per_word` | every slice must get bits: a 6-bit word folds in 2, not 4 |
+
+Arrays with 4 or more lines per row (`words_per_row` + `num_r_ports`) are crowded
+and can take minutes to route.
+
+## Differences from OpenRAM
+
+What matches: the config format and option names, the command-line flags, the
+file names (`NAME_TT_1p8V_25C.lib`), the log, the datasheet, the copied config,
+`macros/Makefile` and `macros/latch_configs/`.
+
+What does not:
+
+- **Ports.** One write port and separate read ports, never a shared read/write
+  port. OpenRAM's default is one read/write port; the default here is one write
+  and one read port.
+- **Pin names.** `clk`, `write_enable` (active high), `write_addr`,
+  `write_data`, `read_addr`, `read_data`, not OpenRAM's `clk0`, `csb0` (active
+  low), `addr0`, `din0`, `dout0`. One clock serves every port.
+- **Power pins** are `VPWR` and `VGND`, not `vccd1` and `vssd1`.
+- **Reads** are combinational by default. `sync_read = True` is closer to an
+  OpenRAM read.
+- **No byte write masks.** Build one array per byte, or write whole words.
+- **Characterization** uses extracted parasitics and static timing, not SPICE,
+  and is on by default. OpenRAM defaults to the analytical model.
+- **Only sky130**, with `sky130_fd_sc_hd`.
+
+## Using OpenLATCH as a library
+
+The generator is a Rust crate with no dependencies, so another tool can embed it
+and know a macro's exact size without writing a file:
+
+```toml
+[dependencies]
+openlatch = { path = "../OpenLATCH" }
+```
+
+```rust
+let spec = openlatch::Spec { sync_read: true, ..openlatch::Spec::new("tags", 24, 32) };
+let built = openlatch::build(&spec, openlatch::ROUTE_TIMEOUT)?;
+let (w, h) = built.die_um();
+let lef = built.layout.lef(&built.edge_free);
+let def = built.layout.def();
+```
+
+`openlatch::job::files` gives every input of the checking job, and
+`openlatch::job::check_script` the script that runs it. A `job::Host` sets the
+names that appear in them. net-compiler uses OpenLATCH this way. The layout is
+deterministic: the same `Spec` always gives the same bytes.
+
+## Tests
+
+```sh
+cargo test --release
+```
+
+runs without outside tools: config parsing, options and corners, the command
+line, and layouts of many shapes.
+
+`tests/functional.sh` simulates a built macro in Icarus Verilog with random
+writes and reads against a reference memory, first the model and then the
+layout's gate netlist:
+
+```sh
+bash tests/functional.sh macros/example_sky130_16x32
+```
+
+The strongest test is a full run: DRC and LVS judge the real layout.
+
+## Troubleshooting
+
+| You see | Do this |
+|---|---|
+| `not found: magic ...` | Put the tools on `PATH`, install LibreLane with Nix, or use `--no_gds` |
+| `no sky130A PDK found` | Set `OPENLATCH_PDK_ROOT` to the folder that holds `sky130A` |
+| A net that does not route | Try another `words_per_row`, or raise `route_timeout` |
+| `does not fit the tiler` | See the [limits](#choosing-a-shape) |
+| `misses timing inside at clock_period` | Use a longer `clock_period`, `sync_read`, or fewer rows |
+| DRC or LVS errors | These are bugs in OpenLATCH. Please open an issue with the config file and `NAME.reports/` |
+
+`-k` keeps the job folder, with the scripts and logs of every tool, and prints
+where it is.
+
+## License
+
+BSD 3-Clause; see [LICENSE](LICENSE).

@@ -1,0 +1,5 @@
+/target
+/macros/*/
+!/macros/latch_configs/
+/macros/*.ok
+/temp
