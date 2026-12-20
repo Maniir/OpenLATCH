@@ -11,10 +11,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Builds the macro and writes its files. `config` is the file the options
-/// came from, copied next to the results. The log is written even when the
+/// Where the options came from, kept next to the results as `NAME.py`.
+#[derive(Clone, Copy, Debug)]
+pub enum Config<'a> {
+    File(&'a Path),
+    /// A config file's text that gives the same options.
+    Text(&'a str),
+    None,
+}
+
+/// Builds the macro and writes its files. The log is written even when the
 /// run fails.
-pub fn run(opts: &Options, config: Option<&Path>, log: &mut Log) -> Result<(), String> {
+pub fn run(opts: &Options, config: Config, log: &mut Log) -> Result<(), String> {
     let out = PathBuf::from(&opts.output_path);
     std::fs::create_dir_all(&out).map_err(|e| {
         let e = format!("cannot make the output folder {}: {e}", out.display());
@@ -36,7 +44,7 @@ pub fn run(opts: &Options, config: Option<&Path>, log: &mut Log) -> Result<(), S
     }))
 }
 
-fn build_and_save(opts: &Options, config: Option<&Path>, out: &Path, log: &mut Log) -> Result<(), String> {
+fn build_and_save(opts: &Options, config: Config, out: &Path, log: &mut Log) -> Result<(), String> {
     let spec = opts.spec();
     let (corners, notes) = opts.corners()?;
     for n in notes {
@@ -77,7 +85,10 @@ fn build_and_save(opts: &Options, config: Option<&Path>, out: &Path, log: &mut L
         write(log, "LEF", &at(".lef"), &b.layout.lef(&b.edge_free))?;
         write(log, "DEF", &at(".def"), &b.layout.def())?;
     }
-    if let Some(src) = config {
+    if let Config::Text(text) = config {
+        write(log, "Config", &at(".py"), text)?;
+    }
+    if let Config::File(src) = config {
         let dst = at(".py");
         let same = std::fs::canonicalize(src).ok().is_some_and(|s| std::fs::canonicalize(&dst).ok() == Some(s));
         if !same {

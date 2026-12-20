@@ -1,7 +1,7 @@
 # OpenLATCH
 
-A latch-array memory compiler for the SKY130 PDK. You give it a short config
-file; it gives you a hard macro: GDS, LEF, Liberty timing models, Verilog,
+A latch-array memory compiler for the SKY130 PDK. You describe a
+memory in a short config file or on the command line; it gives you a hard macro: GDS, LEF, Liberty timing models, Verilog,
 SPICE and a datasheet, checked with Magic (DRC) and Netgen (LVS) and timed with
 OpenROAD.
 
@@ -11,6 +11,7 @@ option names, the same kinds of output file. There is no GUI.
 
 ```sh
 openlatch macros/latch_configs/example_sky130_16x32.py
+openlatch --word_size 32 --num_words 16 -o my_latch -p macro/my_latch
 ```
 
 ![A 16-word, 8-bit latch array with its parts labelled: the core of latches, the west strip of decoders and clock gates, the write data flip-flops, the address predecoders and the read outputs](docs/images/anatomy.png)
@@ -158,6 +159,12 @@ Timing at 10 ns: worst setup slack 4.080 ns, worst hold slack 5.061 ns
 
 Everything is in `macro/my_latch/`. Open `my_latch.html` for the datasheet.
 
+The same without a config file:
+
+```sh
+openlatch --word_size 32 --num_words 16 --output_name my_latch --output_path macro/my_latch
+```
+
 To try shapes quickly, leave the tools out. This takes well under a second for
 small arrays and tells you the exact size:
 
@@ -183,26 +190,58 @@ make OPENLATCH_OPTS="-n" example_sky130_16x32    # pass options
 ## Command line
 
 ```text
-openlatch [options] <config file>
+openlatch [options] [config file]
 ```
 
-The `.py` may be left off. Options win over the config file.
+Every [config option](#config-files) is also an option here, so a config file is
+never required. Without one you need at least `--word_size` and `--num_words`.
+With one, the options win over it:
 
-| Option | Meaning |
+```sh
+# Everything on the command line
+openlatch --word_size 16 --num_words 128 --words_per_row 2 --sync_read \
+    --process_corners TT,SS --clock_period 8 -o regs -p macro/regs
+
+# A config file with changes
+openlatch my_latch.py --num_r_ports 2 -o my_latch_2r
+```
+
+How to write them:
+
+| Kind of option | On the command line | In a config file |
+|---|---|---|
+| Number or text | `--num_words 16` or `--num_words=16` | `num_words = 16` |
+| On or off | `--sync_read`, `--no_sync_read` | `sync_read = True`, `False` |
+| List | `--process_corners TT,SS` | `process_corners = ["TT", "SS"]` |
+| Exact corners | `--use_specified_corners TT:1.8:25,SS:1.6:-40` | `use_specified_corners = [("TT", 1.8, 25), ("SS", 1.6, -40)]` |
+| Left to OpenLATCH | `--words_per_row auto` | `words_per_row = None` |
+
+`--word-size` works as well as `--word_size`. If an option is given twice, the
+last one counts. `openlatch -h` lists them all.
+
+These have short or second names:
+
+| Option | Same as |
 |---|---|
-| `-h`, `--help` | Show the help |
-| `--version` | Show the version |
-| `-o`, `--output NAME` | Macro name and base name of the files (`output_name`) |
-| `-p`, `--outpath PATH` | Output folder (`output_path`) |
-| `-n`, `--nocheck` | No DRC or LVS |
-| `-a`, `--analytical` | Estimate the timing instead of characterizing it |
-| `-c`, `--characterize` | Characterize with OpenROAD (the default) |
-| `--netlist_only` | Netlists and models only, no layout files |
-| `--no_gds` | Run no outside tools: no GDS, no checks, estimated timing |
-| `-j`, `--threads N` | Tool processes at once: DRC stripes, timing corners (default: one per core) |
-| `-t`, `--tech NAME` | Technology; only `sky130` |
-| `-k`, `--keeptemp` | Keep the temporary folder |
-| `-v`, `--verbose` | Show the tools' output too |
+| `-o`, `--output NAME` | `--output_name` |
+| `-p`, `--outpath PATH` | `--output_path` |
+| `-t`, `--tech NAME` | `--tech_name` |
+| `-j`, `--threads N` | `--num_threads` |
+| `-n`, `--nocheck` | `--no_check_lvsdrc`: no DRC or LVS |
+| `-a`, `--analytical` | `--analytical_delay`: estimate the timing |
+| `-c`, `--characterize` | `--no_analytical_delay`: characterize with OpenROAD (the default) |
+| `--no_gds` | `--no_write_gds`: run no outside tools, so no GDS, no checks and estimated timing |
+| `-k`, `--keeptemp` | `--keep_temp` |
+| `-v`, `--verbose` | one more `--verbose_level`: show the tools' output too |
+| `-h`, `--help`; `--version` | |
+
+The log records the options given on the command line. Without a config file,
+`NAME.py` in the output folder holds them as a config file, so the macro can be
+built again from it.
+
+One thing to know when you combine the two: a name the config file works out
+itself, such as `output_name = "latch_{}".format(word_size)`, uses the file's
+`word_size`, not the one on the command line. Give `-o` too.
 
 ## Config files
 
@@ -297,7 +336,7 @@ warning.
 | `NAME.json` | Area, cell count, DRC and LVS errors, slacks, with LibreLane's metric names |
 | `NAME.reports/` | Magic's DRC report and Netgen's LVS report |
 | `NAME.log` | Everything the run printed |
-| `NAME.py` | A copy of the config |
+| `NAME.py` | A copy of the config file, or the command-line options as one |
 
 ## The memory: pins and timing
 
@@ -486,7 +525,7 @@ met1, purple met2, teal met3, orange met4.
 
 | File | Job |
 |---|---|
-| `src/main.rs` | Command line |
+| `src/main.rs`, `src/cli.rs` | Command line |
 | `src/config.rs`, `src/options.rs` | Config files; every option, default and corner |
 | `src/compiler.rs` | One run, from options to output files |
 | `src/array.rs` | The array: shape, placement, grid wiring, netlist, power |
@@ -521,12 +560,14 @@ and can take minutes to route.
 
 ## Differences from OpenRAM
 
-What matches: the config format and option names, the command-line flags, the
+What matches: the config format and option names, the short command-line flags, the
 file names (`NAME_TT_1p8V_25C.lib`), the log, the datasheet, the copied config,
 `macros/Makefile` and `macros/latch_configs/`.
 
 What does not:
 
+- **Command line.** Every option can be given there, and the config file can be
+  left out. OpenRAM always needs one.
 - **Ports.** One write port and separate read ports, never a shared read/write
   port. OpenRAM's default is one read/write port; the default here is one write
   and one read port.

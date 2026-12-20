@@ -48,6 +48,28 @@ fn options_on_the_command_line_win() {
     assert!(d.join("res/b.v").is_file() && !d.join("res/b.lef").exists());
 }
 
+/// No config file: flags alone give the same macro as a config file, and the
+/// config written beside it builds it again.
+#[test]
+fn flags_replace_the_config_file() {
+    let d = dir("flags");
+    std::fs::write(d.join("c.py"), "word_size = 8\nnum_words = 12\nnum_r_ports = 2\nsync_read = True\nrows_per_word = 2\nrotate = \"cw\"\nprocess_corners = [\"TT\", \"SS\"]\ntemperatures = [25, -40]\nsupply_voltages = [1.8, 1.6]\nclock_period = 7.5\nwrite_gds = False\noutput_name = \"m\"\noutput_path = \"a\"\noutput_extended_config = True\n").unwrap();
+    let (o, text) = run(&d, &["c"]);
+    assert!(o.status.success(), "{text}");
+    let flags = ["--word_size", "8", "--num-words=12", "--num_r_ports", "2", "--sync_read", "--rows_per_word", "2", "--rotate", "cw", "--process_corners", "TT,SS", "--temperatures", "25,-40", "--supply_voltages", "1.8,1.6", "--clock_period", "7.5", "--no_gds", "-o", "m", "-p", "b", "--output_extended_config"];
+    let (o, text) = run(&d, &flags);
+    assert!(o.status.success() && text.contains("From the command line: "), "{text}");
+    let (o, text) = run(&d, &["b/m.py", "-p", "c"]);
+    assert!(o.status.success(), "{text}");
+    let read = |dir: &str, s: &str| std::fs::read_to_string(d.join(dir).join(format!("m{s}"))).unwrap();
+    for again in ["b", "c"] {
+        for f in [".lef", ".def", ".v", ".sp", "_TT_1p8V_25C.lib", "_SS_1p6V_-40C.lib"] {
+            assert_eq!(read("a", f), read(again, f), "{again}/m{f}");
+        }
+        assert_eq!(read("a", "_extended.py").replace("\"a\"", "\"?\""), read(again, "_extended.py").replace(&format!("\"{again}\""), "\"?\""));
+    }
+}
+
 #[test]
 fn mistakes_are_explained() {
     let d = dir("mistakes");
@@ -55,6 +77,8 @@ fn mistakes_are_explained() {
     std::fs::write(d.join("big.py"), "word_size = 8\nnum_words = 64\nnum_r_ports = 6\n").unwrap();
     for (args, code, want) in [
         (&[][..], 2, "no config file"),
+        (&["--word_size", "8"], 2, "--num_words are needed"),
+        (&["--word_size", "8", "--num_words", "1"], 1, "less than 2"),
         (&["--wat", "rw.py"], 2, "no such option: --wat"),
         (&["-j"], 2, "-j needs a value"),
         (&["missing"], 1, "cannot read config file"),

@@ -152,6 +152,12 @@ fn corner(name: &str, v: &Value) -> Result<(String, f64, f64), String> {
     }
 }
 
+/// The option `name` looks like a misspelling of.
+pub fn closest(name: &str) -> Option<&'static str> {
+    let all = Options::default().all();
+    all.iter().map(|(k, _)| (distance(k, name), *k)).filter(|(d, k)| k.len() > 5 && *d <= 2).min().map(|(_, k)| k)
+}
+
 /// Edits (insert, delete, replace) between two words.
 fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
@@ -218,7 +224,7 @@ impl Options {
                 "num_banks" | "num_spare_rows" | "num_spare_cols" => {}
                 _ if NO_EFFECT.contains(&n.as_str()) => {}
                 _ => {
-                    if let Some((known, _)) = self.all().iter().find(|(k, _)| k.len() > 5 && distance(k, n) <= 2) {
+                    if let Some(known) = closest(n) {
                         warnings.push(format!("{n} is not an option; did you mean {known}?"));
                     }
                 }
