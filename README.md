@@ -14,10 +14,10 @@ openlatch macros/latch_configs/example_sky130_16x32.py
 openlatch --word_size 32 --num_words 16 -o my_latch -p macro/my_latch
 ```
 
-![A 16-word, 8-bit latch array with its parts labelled: the core of latches, the west strip of decoders and clock gates, the write data flip-flops, the address predecoders and the read outputs](docs/images/anatomy.png)
+![A 16-word, 8-bit latch array with its parts labelled: the core of latches, the west strip of decoders and clock gates, the write data flip-flops, the address predecoders and clock buffers, and the read outputs](docs/images/anatomy.png)
 
-*A finished macro: 16 words of 8 bits. [How it works](#how-it-works) explains
-the parts.*
+*A finished macro: 16 words of 8 bits, made with [`dense = True`](#choosing-a-shape).
+[How it works](#how-it-works) explains the parts.*
 
 **Contents:**
 [When to use it](#when-to-use-a-latch-array) ·
@@ -276,7 +276,7 @@ These change the macro's outline, never its behaviour.
 | `rows_per_word` | 1 | 1, 2 or 4: each word folded over that many rows, narrower and taller. Not with `words_per_row` |
 | `rotate` | `"none"` | `"cw"` or `"ccw"`: turn the finished macro a quarter |
 | `pin_edge` | `"none"` | `"south"`, `"north"`, `"west"` or `"east"`: every pin on that one edge (see [One pin edge](#one-pin-edge)); not with `rotate` |
-| `dense` | `False` | Try narrower strips and fewer rows around the core and keep the smallest layout that routes. Takes several layout runs instead of one |
+| `dense` | `False` | Try narrower strips and fewer rows around the core and keep the smallest layout that routes. Layout can take several times as long |
 | `open_met4` | `False` | The LEF blocks met4 only where the macro has met4 (see [Using a macro](#using-a-macro-in-a-chip)) |
 
 ### Corners
@@ -368,7 +368,7 @@ data and read data side by side at its column. The macro can then be placed
 against the edge of its parent block with every pin facing the logic it
 serves.
 
-![The same 16-word, 8-bit array three ways: as it comes, with read data north, write data south and the controls west; with pin_edge = "south", where the read outputs sit beside the write flops and every pin is on the south edge; and with pin_edge = "west", the same layout turned](docs/images/pinedge.png)
+![The same 16-word, 8-bit array three ways, all with dense = True: with the default pin edges, read data north, write data south and the controls west; with pin_edge = "south", where the read outputs sit beside the write flops and every pin is on the south edge; and with pin_edge = "west", the same layout turned](docs/images/pinedge.png)
 
 ```sh
 openlatch --word_size 8 --num_words 16 --pin_edge south -o my_latch
@@ -385,7 +385,8 @@ pin_edge = "south"
 The read muxes, output inverters and read flops move from the north strip down
 beside the write data flops, and the bit lines run down to them. The macro
 keeps its size: the rows that held the read logic in the north move to the
-south.
+south. With `dense`, as in the picture, the two layouts are searched separately
+and can differ slightly.
 
 `"north"` is that layout mirrored top to bottom. `"west"` is it turned a
 quarter clockwise and `"east"` counterclockwise, so `pin_edge` does not go
@@ -478,7 +479,8 @@ two neighbouring words:
 - **West strip:** each word's write decode gate, clock gate (`dlclkp`) and read
   select drivers.
 - **South strip:** one flip-flop per bit for the write data, the address
-  predecoders and the clock buffers.
+  predecoders and the clock buffers. With `dense`, predecoders and clock buffers
+  go wherever there is room around the core.
 - **North strip:** inverters that drive `read_data`, muxes when a bit has more
   than one bit line, and the flops of `sync_read`.
 
@@ -512,7 +514,7 @@ of the worst setup slack.
 
 ### Other shapes
 
-![Seven arrays at the same scale: 16 x 64 bits flat and folded, two read ports, 128 words with two per row, 16 x 32 plain and turned, and 256 words in two segments](docs/images/shapes.png)
+![Eight arrays at the same scale, all with dense = True: 16 x 64 bits flat and folded, two read ports, 128 words with two per row, 16 x 32 plain, with byte enables and turned, and 256 words in two segments](docs/images/shapes.png)
 
 - **`words_per_row`** interleaves words by bit: with 2, columns hold bit 0 of
   word 0, bit 0 of word 1, bit 1 of word 0, and so on. Each word keeps its own
@@ -523,6 +525,8 @@ of the worst setup slack.
 - **Segments.** A bit line spans at most 64 rows. Deeper arrays are cut
   automatically into 2, 4 or 8 stacked segments with their own bit lines, and a
   mux picks the segment by the high address bits.
+- **`write_size`** adds the second clock gates, one column of them at the west
+  end of each group of bits (yellow in the picture).
 - **`rotate`** turns the finished layout, then redraws the power straps
   vertically.
 - **`pin_edge`** moves the read logic south and every pin to the south edge,
@@ -568,7 +572,9 @@ models, and no SPICE simulation is run.
 ### The pictures
 
 The layouts in this README are drawn from OpenLATCH's GDS files and labelled
-afterwards. All of them passed DRC and LVS. Colours: green diffusion, red gates,
+afterwards. They use `dense = True`, apart from the close-up of two tiles, which
+are the same either way, and the plain half of the `dense` comparison. All of
+them passed DRC and LVS. Colours: green diffusion, red gates,
 light blue local interconnect, blue met1, purple met2, teal met3, orange met4.
 
 ### The source
@@ -602,7 +608,9 @@ Run with `--no_gds` to see a size, then change one option at a time.
   | 64 x 32 | 299.00 x 198.56 | 273.70 x 190.40 | 12 % |
   | 48 x 64 | 541.88 x 157.76 | 527.16 x 149.60 | 8 % |
 
-  At 64 x 32 the read delay was under 1 % longer. The search is bounded by
+  ![The same 64 x 32 array with and without dense, at the same scale: the core of latches is identical, and the strip of decoders beside it is about half as wide](docs/images/dense.png)
+
+  Read delay stays practically the same. The search is bounded by
   `route_timeout`; running out of time is an error, so the same options always
   give the same layout.
 - **Pins on the wrong sides, or the wrong way round for the slot:** `rotate`.
