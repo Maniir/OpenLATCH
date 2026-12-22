@@ -27,6 +27,8 @@ The memory:
       --num_w_ports N             write ports: 1
       --num_rw_ports N            read/write ports: 0
       --sync_read                 register the read data
+      --write_size N              bits per write enable: adds byte_enable pins
+                                  (default: whole words)
 
 Its shape:
       --words_per_row N           1, 2, 4 or 8 (default: the squarest)
@@ -35,6 +37,9 @@ Its shape:
       --pin_edge EDGE             every pin on one edge: south, north, west or
                                   east (default none: controls west, write
                                   data south, read data north)
+      --dense                     look for the smallest layout that routes
+      --open_met4                 let the chip route on met4 over the macro,
+                                  wherever the macro itself has no met4
 
 Technology and corners:
   -t, --tech, --tech_name NAME    technology (sky130)
@@ -135,7 +140,7 @@ fn value(flag: &str, option: &str, s: &str) -> Result<Value, String> {
             })
             .collect::<Result<_, _>>()
             .map(Value::List),
-        "words_per_row" | "num_threads" if ["none", "auto"].contains(&s.to_ascii_lowercase().as_str()) => Ok(Value::None),
+        "words_per_row" | "num_threads" | "write_size" if ["none", "auto"].contains(&s.to_ascii_lowercase().as_str()) => Ok(Value::None),
         _ => number(flag, s),
     }
 }

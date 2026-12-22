@@ -148,6 +148,8 @@ pub struct Layout {
     pub vias: BTreeMap<&'static str, ViaDef>,
     /// Netlist ports in order: name, direction, bits (0 = scalar).
     pub ports: Vec<(String, Dir, u32)>,
+    /// The LEF obstructs met4 only where there is met4.
+    pub open_met4: bool,
 }
 
 fn leak(s: String) -> &'static str {
@@ -397,6 +399,35 @@ impl Layout {
         let pt = |(x, y): (i64, i64)| if cw { (y, w - x) } else { (h - y, x) };
         let (a, b) = (pt((x0, y0)), pt((x1, y1)));
         (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
+    }
+
+    /// From a pin's met2 pad to a row line: up met2 to one on met3, or along
+    /// met1 to one on met1.
+    pub fn to_line(&mut self, net: &str, (x, y): (i64, i64), (layer, line_y): (Layer, i64)) {
+        match layer {
+            Layer::Met3 => {
+                self.add(net, Shape::Rect(Layer::Met2, (x - 130, y.min(line_y), x + 130, y.max(line_y))));
+                self.add(net, Shape::Via(Layer::Met2, "M2M3_PR", (x, line_y)));
+            }
+            _ => self.wire(net, Layer::Met1, (x, y), (x, line_y)),
+        }
+    }
+
+    /// Every piece of signal wiring on met4, as drawn (wires with their
+    /// ends, via pads). Power on met4 is all pins.
+    pub fn met4_wiring(&self) -> Vec<(i64, i64, i64, i64)> {
+        let mut out: Vec<(i64, i64, i64, i64)> = Vec::new();
+        for sh in self.nets.values().flat_map(|n| &n.shapes) {
+            match *sh {
+                Shape::Wire(Layer::Met4, a, b) => out.push((a.0.min(b.0) - 150, a.1.min(b.1) - 150, a.0.max(b.0) + 150, a.1.max(b.1) + 150)),
+                Shape::Rect(Layer::Met4, r) => out.push(r),
+                Shape::Via(Layer::Met3, _, (x, y)) => out.push((x - 165, y - 165, x + 165, y + 165)),
+                _ => {}
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     pub fn wire(&mut self, net: &str, layer: Layer, a: (i64, i64), b: (i64, i64)) {
@@ -719,6 +750,12 @@ impl Layout {
             // a pin from any side and land a via on it, and the obstruction
             // (wide metal, so wide spacing) keeps its distance.
             let mut rects = vec![(0, 0, w, h)];
+            if l == Layer::Met4 && self.open_met4 {
+                for r in self.met4_wiring() {
+                    let _ = writeln!(s, "      RECT {} {} {} {} ;", um(r.0), um(r.1), um(r.2), um(r.3));
+                }
+                continue;
+            }
             for (_, strip) in edge_free.iter().filter(|(fl, _)| *fl == l) {
                 rects = rects.into_iter().flat_map(|r| subtract(r, *strip)).collect();
             }

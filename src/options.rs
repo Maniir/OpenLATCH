@@ -16,6 +16,8 @@ pub struct Options {
     pub num_w_ports: u32,
     /// Register the read data: it comes one cycle after the address.
     pub sync_read: bool,
+    /// Bits per write enable; `None` writes whole words.
+    pub write_size: Option<u32>,
 
     // ---- Its shape ----
     /// 1, 2, 4 or 8 words side by side in a row; `None` picks the squarest.
@@ -28,6 +30,10 @@ pub struct Options {
     /// north), or the one edge every pin is on: `south`, `north`, `west` or
     /// `east`.
     pub pin_edge: String,
+    /// Look for the smallest layout that routes (takes longer).
+    pub dense: bool,
+    /// Leave met4 open to the level above wherever the macro has none.
+    pub open_met4: bool,
 
     // ---- Technology and corners ----
     pub tech_name: String,
@@ -73,10 +79,13 @@ impl Default for Options {
             num_r_ports: 1,
             num_w_ports: 1,
             sync_read: false,
+            write_size: None,
             words_per_row: None,
             rows_per_word: 1,
             rotate: "none".into(),
             pin_edge: "none".into(),
+            dense: false,
+            open_met4: false,
             tech_name: "sky130".into(),
             nominal_corner_only: false,
             process_corners: Vec::new(),
@@ -197,6 +206,9 @@ impl Options {
                 "rows_per_word" => self.rows_per_word = uint(n, v)?,
                 "rotate" => self.rotate = text(n, v)?,
                 "pin_edge" => self.pin_edge = text(n, v)?,
+                "dense" => self.dense = boolean(n, v)?,
+                "open_met4" => self.open_met4 = boolean(n, v)?,
+                "write_size" => self.write_size = if *v == Value::None { None } else { Some(uint(n, v)?) },
                 "tech_name" => self.tech_name = text(n, v)?,
                 "nominal_corner_only" => self.nominal_corner_only = boolean(n, v)?,
                 "process_corners" => self.process_corners = list(n, v, text)?,
@@ -219,12 +231,6 @@ impl Options {
                 "output_extended_config" => self.output_extended_config = boolean(n, v)?,
                 // OpenRAM features that change what the memory does: never
                 // ignored silently.
-                "write_size" => {
-                    let full = vars.get("word_size").is_some_and(|w| w == v);
-                    if *v != Value::None && !full {
-                        return Err("write_size: a latch array writes whole words; leave it out, or build one array per byte".into());
-                    }
-                }
                 "num_banks" if *v != Value::Int(1) => return Err("num_banks: a latch array is one bank; leave it out".into()),
                 "num_spare_rows" | "num_spare_cols" if *v != Value::Int(0) => return Err(format!("{n}: latch arrays have no spare rows or columns; leave it out")),
                 "num_banks" | "num_spare_rows" | "num_spare_cols" => {}
@@ -261,6 +267,11 @@ impl Options {
         }
         if self.num_r_ports == 0 {
             return Err("num_r_ports must be at least 1".into());
+        }
+        if let Some(m) = self.write_size {
+            if m == 0 || self.word_size % m != 0 {
+                return Err(format!("write_size = {m} must divide word_size ({}): the bits each write enable covers", self.word_size));
+            }
         }
         if ![1, 2, 4].contains(&self.rows_per_word) {
             return Err(format!("rows_per_word is 1, 2 or 4, not {}", self.rows_per_word));
@@ -309,6 +320,9 @@ impl Options {
             },
             one_edge: self.pin_edge != "none",
             flip: self.pin_edge == "north",
+            write_size: self.write_size,
+            dense: self.dense,
+            open_met4: self.open_met4,
         }
     }
 
@@ -330,10 +344,13 @@ impl Options {
             ("num_r_ports", int(self.num_r_ports)),
             ("num_w_ports", int(self.num_w_ports)),
             ("sync_read", Value::Bool(self.sync_read)),
+            ("write_size", opt(self.write_size)),
             ("words_per_row", opt(self.words_per_row)),
             ("rows_per_word", int(self.rows_per_word)),
             ("rotate", s(&self.rotate)),
             ("pin_edge", s(&self.pin_edge)),
+            ("dense", Value::Bool(self.dense)),
+            ("open_met4", Value::Bool(self.open_met4)),
             ("tech_name", s(&self.tech_name)),
             ("nominal_corner_only", Value::Bool(self.nominal_corner_only)),
             ("process_corners", Value::List(self.process_corners.iter().map(s).collect())),
@@ -489,7 +506,7 @@ mod tests {
 
     #[test]
     fn openram_features_a_latch_array_lacks_are_errors() {
-        for (line, want) in [("num_rw_ports = 1", "num_rw_ports = 0"), ("write_size = 2", "whole words"), ("num_banks = 2", "one bank"), ("num_spare_rows = 1", "spare"), ("tech_name = \"freepdk45\"", "not supported"), ("output_name = \"8x16\"", "Verilog name"), ("sync_read = 1", "True or False")] {
+        for (line, want) in [("num_rw_ports = 1", "num_rw_ports = 0"), ("write_size = 3", "must divide word_size"), ("num_banks = 2", "one bank"), ("num_spare_rows = 1", "spare"), ("tech_name = \"freepdk45\"", "not supported"), ("output_name = \"8x16\"", "Verilog name"), ("sync_read = 1", "True or False")] {
             let e = opts(&format!("word_size = 8\nnum_words = 16\n{line}")).unwrap_err();
             assert!(e.contains(want), "{line}: {e}");
         }

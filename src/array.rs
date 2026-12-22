@@ -48,13 +48,32 @@ pub struct Spec {
     /// Mirror the macro top to bottom (before turning it): south pins go
     /// north.
     pub flip: bool,
+    /// Bits per write enable (`byte_enable`), dividing the width; `None` or
+    /// the whole width writes whole words.
+    pub write_size: Option<u32>,
+    /// Look for the smallest routable strips around the core instead of
+    /// taking the first that route.
+    pub dense: bool,
+    /// The LEF obstructs met4 only where the macro has met4 (always the
+    /// whole macro otherwise), so the level above can route over the rest.
+    pub open_met4: bool,
 }
 
 impl Spec {
     /// One combinational read port, with the words per row picked for the
     /// squarest macro.
     pub fn new(name: impl Into<String>, width: u32, depth: u32) -> Spec {
-        Spec { name: name.into(), width, depth, reads: read_names(1), sync_read: false, words_per_row: None, fold: 1, turn: 0, one_edge: false, flip: false }
+        Spec { name: name.into(), width, depth, reads: read_names(1), sync_read: false, words_per_row: None, fold: 1, turn: 0, one_edge: false, flip: false, write_size: None, dense: false, open_met4: false }
+    }
+
+    /// Bits per write enable, when the words are written in parts.
+    pub fn mask(&self) -> Option<u32> {
+        self.write_size.filter(|&m| m != self.width)
+    }
+
+    /// Bits of the `byte_enable` port (0: there is none).
+    pub fn write_enables(&self) -> u32 {
+        self.mask().map_or(0, |m| self.width / m.max(1))
     }
 }
 
@@ -145,6 +164,19 @@ fn log2(n: u32) -> u32 {
 pub fn shape(spec: &Spec) -> Result<u32, String> {
     let ports = spec.reads.len() as u32;
     let f = spec.fold.max(1);
+    let masked = spec.mask().is_some();
+    if let Some(m) = spec.mask() {
+        if m == 0 || spec.width % m != 0 {
+            return Err(format!("{}: write_size={m} does not divide the word size ({})", spec.name, spec.width));
+        }
+        if f > 1 && spec.width.div_ceil(f) % m != 0 {
+            return Err(format!("{}: with rows_per_word={f} each row holds {} bits, which write_size={m} does not divide", spec.name, spec.width.div_ceil(f)));
+        }
+    }
+    // Lines along a row: a clock per word (with write enables also one per
+    // word that each group of bits has its own piece of) and a read select
+    // per port.
+    let row_lines = |k: u32| k * (1 + u32::from(masked)) + ports;
     if f > 1 {
         if ![2, 4].contains(&f) || spec.width < f {
             return Err(format!("{}: rows_per_word is 2 or 4, and at most the word size", spec.name));
@@ -155,14 +187,14 @@ pub fn shape(spec: &Spec) -> Result<u32, String> {
         if spec.words_per_row.is_some_and(|k| k > 1) {
             return Err(format!("{}: rows_per_word and words_per_row do not go together", spec.name));
         }
-        if !(2..=SEG_ROWS).contains(&spec.depth) || 1 + ports > ROW_LINES {
+        if !(2..=SEG_ROWS).contains(&spec.depth) || row_lines(1) > ROW_LINES {
             return Err(format!("{}: rows_per_word={f} needs 2..{SEG_ROWS} words ({} here)", spec.name, spec.depth));
         }
         return Ok(1);
     }
     let fits = |k: u32| {
         let rows = spec.depth.div_ceil(k);
-        k + ports <= ROW_LINES && rows >= 2 && rows <= MAX_ROWS
+        row_lines(k) <= ROW_LINES && rows >= 2 && rows <= MAX_ROWS
     };
     if let Some(k) = spec.words_per_row {
         if ![1, 2, 4, 8].contains(&k) {
@@ -170,10 +202,11 @@ pub fn shape(spec: &Spec) -> Result<u32, String> {
         }
         if !fits(k) {
             return Err(format!(
-                "{}: words_per_row={k} does not fit the tiler ({} rows, {} read ports; rows 2..{MAX_ROWS}, words per row + read ports <= {ROW_LINES})",
+                "{}: words_per_row={k} does not fit the tiler ({} rows, {} read ports; rows 2..{MAX_ROWS}, {} + read ports <= {ROW_LINES})",
                 spec.name,
                 spec.depth.div_ceil(k),
-                ports
+                ports,
+                if masked { "2 x words per row" } else { "words per row" }
             ));
         }
         return Ok(k);
@@ -190,15 +223,15 @@ pub fn shape(spec: &Spec) -> Result<u32, String> {
         let h = f64::from(rows + if banks > 1 { 2 * banks } else { 0 }) * ROW as f64;
         // Five or more lines per row crowd the west strip's met3: only when
         // nothing else fits.
-        let score = (w / h).ln().abs() + if k + ports > 4 { 2.0 } else { 0.0 };
+        let score = (w / h).ln().abs() + if row_lines(k) > 4 { 2.0 } else { 0.0 };
         if best.is_none_or(|(s, _)| score < s - 1e-9) {
             best = Some((score, k));
         }
     }
     best.map(|b| b.1).ok_or_else(|| {
         format!(
-            "{}: {} words x {} read ports do not fit the tiler (rows 2..{MAX_ROWS} at 1, 2, 4 or 8 words per row, words per row + read ports <= {ROW_LINES})",
-            spec.name, spec.depth, ports
+            "{}: {} words x {} read ports do not fit the tiler (rows 2..{MAX_ROWS} at 1, 2, 4 or 8 words per row, {} + read ports <= {ROW_LINES})",
+            spec.name, spec.depth, ports, if masked { "2 x words per row" } else { "words per row" }
         )
     })
 }
@@ -302,6 +335,8 @@ struct Ctx {
     l: Layout,
     p: Placer,
     y0: i64,
+    /// What a row further from the wanted one costs a cell, in nm sideways.
+    row_cost: i64,
     nets: BTreeMap<String, Vec<Term>>,
 }
 
@@ -313,7 +348,7 @@ impl Ctx {
     }
     fn put_near(&mut self, name: String, cell: &str, rows: &[usize], target: i64, lo: i64, hi: i64) -> Result<usize, String> {
         let w = cells::cell(cell).width;
-        let (r, x) = self.p.find(rows, w, target, lo, hi, 4 * ROW).ok_or_else(|| format!("no room for {name} ({cell})"))?;
+        let (r, x) = self.p.find(rows, w, target, lo, hi, self.row_cost).ok_or_else(|| format!("no room for {name} ({cell})"))?;
         Ok(self.put(name, cell, r, x))
     }
     /// A pin to be routed: via up to met2, terminal for the router.
@@ -335,7 +370,12 @@ pub fn build(spec: &Spec, timeout: std::time::Duration) -> Result<Built, String>
     // power bus rows), then with the full strips, growing if routing fails.
     // More than 4 lines per row (words per row plus read ports) is already
     // crowded: no tight try for it.
-    let crowded = shape(spec).map_or(false, |k| k as usize + spec.reads.len() > 4);
+    let crowded = shape(spec).map_or(false, |k| (k * (1 + u32::from(spec.mask().is_some()))) as usize + spec.reads.len() > 4);
+    if spec.dense {
+        if let Some(b) = pack(spec, deadline)? {
+            return Ok(b);
+        }
+    }
     for (grow, tight) in [(0, true), (0, false), (1, false), (2, false), (3, false)] {
         if tight && crowded {
             continue;
@@ -343,7 +383,7 @@ pub fn build(spec: &Spec, timeout: std::time::Duration) -> Result<Built, String>
         if std::time::Instant::now() > deadline && !last.is_empty() {
             break;
         }
-        match build_with(spec, grow, tight, deadline) {
+        match build_with(spec, &Room { grow, tight, pack: None }, deadline) {
             Ok(b) => return Ok(b),
             Err(e) => last = e,
         }
@@ -356,7 +396,67 @@ pub fn build(spec: &Spec, timeout: std::time::Duration) -> Result<Built, String>
     Err(last)
 }
 
-fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant) -> Result<Built, String> {
+/// How much room a try gives the strips around the core.
+struct Room {
+    /// Steps of 12 µm west and a row south and north on top of the estimate.
+    grow: i64,
+    /// One row less south and north.
+    tight: bool,
+    /// Set by [`pack`] instead of the two above.
+    pack: Option<Packed>,
+}
+
+#[derive(Clone, Copy)]
+struct Packed {
+    /// Sites of the west strip beyond a row's cells.
+    wiring: i64,
+    /// Rows south and north beyond what their cells fill.
+    south: usize,
+    north: usize,
+}
+
+/// The smallest macro found: as few rows as route around the core, and then
+/// the narrowest west strip. `None` when nothing no larger than the usual
+/// layout routes. The tries are the same on every run (a time limit that
+/// runs out is an error, not a larger macro), so the layout stays a function
+/// of the spec.
+fn pack(spec: &Spec, deadline: std::time::Instant) -> Result<Option<Built>, String> {
+    let attempt = |wiring: i64, south: usize, north: usize| -> Result<Option<Built>, String> {
+        let r = build_with(spec, &Room { grow: 0, tight: true, pack: Some(Packed { wiring, south, north }) }, deadline);
+        if std::time::Instant::now() > deadline {
+            return Err(format!("{}: ran out of time looking for a denser layout; allow the router more time, or build without dense", spec.name));
+        }
+        Ok(r.ok())
+    };
+    let usual = usual_wiring(spec)? / SITE;
+    // One edge has no rows north.
+    let rows: &[(usize, usize)] = if spec.one_edge { &[(0, 0), (1, 0)] } else { &[(0, 0), (0, 1), (1, 0)] };
+    for &(south, north) in rows {
+        for start in [usual / 2, usual] {
+            let Some(mut best) = attempt(start, south, north)? else { continue };
+            let (mut lo, mut hi) = (if start == usual { usual / 2 } else { 0 }, start);
+            while hi - lo > 3 {
+                let mid = (lo + hi) / 2;
+                match attempt(mid, south, north)? {
+                    Some(b) => (best, hi) = (b, mid),
+                    None => lo = mid,
+                }
+            }
+            return Ok(Some(best));
+        }
+    }
+    Ok(None)
+}
+
+/// Width given to the west strip's vertical wiring, nm.
+fn usual_wiring(spec: &Spec) -> Result<i64, String> {
+    let k = shape(spec)?;
+    let lines: u32 = groups(index_bits(spec.depth) - log2(k)).iter().map(|g| 1 << g).sum();
+    Ok((i64::from(lines) * (1 + spec.reads.len() as i64) + i64::from(k) + 6) * 690 + 4_000)
+}
+
+fn build_with(spec: &Spec, room: &Room, deadline: std::time::Instant) -> Result<Built, String> {
+    let Room { grow, tight, .. } = *room;
     let w = spec.width;
     let d = spec.depth;
     let ports = spec.reads.len();
@@ -398,35 +498,52 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
     // One global out-of-range row only without segments.
     let extra = extra && nseg == 1;
     let cols = wb * k;
-    let pair_taps = 2 * tw + SITE <= 28_000;
+    // Write enables: the bits of one enable are neighbours, and at their
+    // west end each word has a second clock gate, which passes the word's
+    // clock on to those bits when they are written.
+    let mask = spec.mask();
+    let group_of = |c: u32| mask.map_or(0, |m| c / m);
+    let bit_gate = sized("dlclkp", &[1, 2, 4], mask.unwrap_or(1) as usize);
+    let gate_w = mask.map_or(0, |_| cells::cell(&bit_gate).width);
+    let group_cols = mask.map_or(u32::MAX, |m| m * k);
+    let group_w = i64::from(k) * gate_w;
+    let pair_taps = 2 * tw + SITE + if group_cols == 1 { 2 } else { 1 } * group_w <= 28_000;
     let tap_after = |col: u32| if pair_taps { col % 2 == 1 } else { true };
     let col_x = |col: u32| -> i64 {
         let taps = if pair_taps { col / 2 } else { col };
-        i64::from(col) * tw + i64::from(taps) * SITE
+        i64::from(col) * tw + i64::from(taps) * SITE + i64::from(col / group_cols + u32::from(mask.is_some())) * group_w
     };
     let core_w = col_x(cols - 1) + tw + if tap_after(cols - 1) { SITE } else { 0 };
 
     // Decode structure.
     let wgroups = groups(rbits);
-    let lines_per_addr: u32 = wgroups.iter().map(|g| 1 << g).sum();
     let ng = wgroups.len();
 
     // West strip width: the row's cells, plus room for vertical wiring.
     let wen_cell = format!("and{}", ng + 1);
     let wen_cell = if ng + 1 == 1 { "buf_1".to_string() } else { sized(&wen_cell, &[1, 2, 4], 1) };
-    let cg_cell = sized("dlclkp", &[1, 2, 4], wb as usize);
+    // With write enables it drives a second gate per group, not the latches.
+    let cg_cell = sized("dlclkp", &[1, 2, 4], mask.map_or(wb, |m| 9 + wb / m) as usize);
     let sel_load = (k * wb) as usize;
     let sel_cell = if ng == 1 { sized("inv", &[2, 4, 8, 16], sel_load) } else { sized(&format!("nand{ng}"), &[1, 2, 4], sel_load) };
     let row_cells = i64::from(k) * (cells::cell(&wen_cell).width + cells::cell(&cg_cell).width) + ports as i64 * cells::cell(&sel_cell).width;
-    let vlines = i64::from(lines_per_addr) * (1 + ports as i64) + i64::from(k) + 6;
-    let ws = ((row_cells + vlines * 690 + 4_000 + grow * 12_000) / SITE + GAP_SITES) * SITE;
+    let ws = match room.pack {
+        Some(p) => row_cells + (p.wiring + GAP_SITES) * SITE,
+        None => ((row_cells + usual_wiring(spec)? + grow * 12_000) / SITE + GAP_SITES) * SITE,
+    };
 
     // Rows: margin, south strip, band, core, band, north strip, margin.
-    let south_rows = if tight { 2 } else { 3 } + grow as usize + (w as usize * 16 * SITE as usize).div_ceil(core_w as usize).saturating_sub(1);
+    // A write enable has a latch and a buffer (at most 12 sites) there.
+    let n_en = spec.write_enables();
+    let south_sites = w as usize * 16 + n_en as usize * 26;
+    let south_rows = match room.pack {
+        Some(p) => p.south + (south_sites * SITE as usize).div_ceil(core_w as usize),
+        None => (if tight { 2 } else { 3 }) + grow as usize + (south_sites * SITE as usize).div_ceil(core_w as usize).saturating_sub(1),
+    };
     let mux_in = i64::from(k * nseg);
     let mux_cells_per_bit: i64 = if mux_in == 1 { 3 } else { (mux_in - 1) * 9 + 3 };
     let per_bit = (mux_cells_per_bit + if spec.sync_read { 16 } else { 0 }) * ports as i64;
-    let north_rows = usize::from(!tight) + ((per_bit * SITE * i64::from(w) + core_w - 1) / core_w) as usize + grow as usize;
+    let north_rows = room.pack.map_or(usize::from(!tight), |p| p.north) + ((per_bit * SITE * i64::from(w) + core_w - 1) / core_w) as usize + grow as usize;
     // One edge: the read logic is in the south strip too.
     let (south_rows, north_rows) = if spec.one_edge { (south_rows + north_rows, 0) } else { (south_rows, north_rows) };
     let band_s = south_rows;
@@ -462,6 +579,7 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
         l: Layout { name: spec.name.clone(), die, ..Default::default() },
         p: Placer { occ: vec![Vec::new(); n_rows], lo: x_w0, hi: core_x1 },
         y0,
+        row_cost: if room.pack.is_some() { 300 } else { 4 * ROW },
         nets: BTreeMap::new(),
     };
     // Ports.
@@ -472,6 +590,9 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
         ("write_addr".into(), Dir::Input, abits),
         ("write_data".into(), Dir::Input, w),
     ];
+    if n_en > 0 {
+        cx.l.ports.push(("byte_enable".into(), Dir::Input, n_en));
+    }
     for (a, dt) in &spec.reads {
         cx.l.ports.push((a.clone(), Dir::Input, abits));
         cx.l.ports.push((dt.clone(), Dir::Output, w));
@@ -523,7 +644,14 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
         let rl = if real { rc.to_string() } else { format!("x{b}") };
         let mut line_nets: Vec<String> = if real { (0..k).map(|g| format!("gclk_{rc}_{g}{sx}")).collect() } else { vec![format!("nc_lo{xs}")] };
         let sel_name = |p: usize| if real { format!("selb_{p}_{rc}{sx}") } else { format!("selbx_{p}{xs}") };
+        // Written in parts: one more line per word, cut into a piece per
+        // group of bits (a net each; `bits_line` is its place in the list).
+        let bits_line = line_nets.len();
+        if real && mask.is_some() {
+            line_nets.extend((0..k).map(|g| format!("gclk_{rc}_{g}_bits{sx}")));
+        }
         line_nets.extend((0..ports).map(sel_name));
+        let bits_net = |g: u32, e: u32| format!("gclk_{rc}_{g}_e{e}{sx}");
         let n_lines = line_nets.len();
         // (layer, cell-relative y)
         let mut slots: Vec<(Layer, i64)> = Vec::new();
@@ -543,6 +671,29 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
             let i = line_nets.iter().position(|n| n == net).unwrap();
             (slots[i].0, orient_y(slots[i].1))
         };
+        // A piece of a group's clock line: from its gate to its last latch.
+        let mut pieces: BTreeMap<String, (i64, i64, usize)> = BTreeMap::new();
+        for col in (0..cols).filter(|c| real && mask.is_some() && c % group_cols == 0) {
+            let e = group_of(col / k + bk.c0);
+            if col / k >= bk.bits {
+                continue;
+            }
+            for g in 0..k {
+                let gx = core_x0 + col_x(col) - group_w + i64::from(g) * gate_w;
+                let gate = cx.l.place(format!("cge_{rc}_{g}_{e}{sx}"), &bit_gate, gx, r as i64, y0);
+                cell_area += gate_w;
+                let word = &line_nets[g as usize];
+                let (px, py) = cx.l.pin_access(gate, "CLK", word);
+                cx.l.to_line(word, (px, py), slot_of(word));
+                // On the enable's column line.
+                cx.l.pin_access(gate, "GATE", &format!("nc_be_{e}"));
+                let out = bits_net(g, e);
+                let line = bits_line + g as usize;
+                let (px, py) = cx.l.pin_access(gate, "GCLK", &out);
+                cx.l.to_line(&out, (px, py), (slots[line].0, orient_y(slots[line].1)));
+                pieces.insert(out, (px, px, line));
+            }
+        }
         for col in 0..cols {
             let (c, g) = (col / k + bk.c0, col % k);
             if c >= bk.c0 + bk.bits {
@@ -552,19 +703,20 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
             let lat = cx.l.place(format!("lat_{rl}_{c}_{g}"), "dlxtp_1", x, r as i64, y0);
             cell_area += cells::cell("dlxtp_1").width;
             let di = format!("nc_di_{c}");
-            let gclk = line_nets[g.min(line_nets.len() as u32 - 1 - ports as u32) as usize].clone();
+            let split = real && mask.is_some();
+            let gclk = if split { bits_net(g, group_of(c)) } else { line_nets[g.min(line_nets.len() as u32 - 1 - ports as u32) as usize].clone() };
             // D: on the column's write data line.
             cx.l.pin_access(lat, "D", &di);
             // GATE: up to its row line.
             let (gx, gy) = cx.l.pin_access(lat, "GATE", &gclk);
-            let (sl, sy) = slot_of(&gclk);
-            match sl {
-                Layer::Met3 => {
-                    cx.l.add(&gclk, Shape::Rect(Layer::Met2, (gx - 130, gy.min(sy), gx + 130, gy.max(sy))));
-                    cx.l.add(&gclk, Shape::Via(Layer::Met2, "M2M3_PR", (gx, sy)));
-                }
-                _ => cx.l.wire(&gclk, Layer::Met1, (gx, gy), (gx, sy)),
-            }
+            let slot = if split {
+                let piece = pieces.get_mut(&gclk).ok_or("a latch without its group's clock gate")?;
+                piece.1 = gx;
+                (slots[piece.2].0, orient_y(slots[piece.2].1))
+            } else {
+                slot_of(&gclk)
+            };
+            cx.l.to_line(&gclk, (gx, gy), slot);
             // Q to every read inverter's A, on met1.
             let q = format!("nc_q_{rl}_{c}_{g}");
             cx.l.connect(lat, "Q", &q);
@@ -598,10 +750,14 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
             }
             cx.l.wire(&q, Layer::Met1, (x + 5290, qy), (qx_end, qy));
         }
+        for (net, (x0, x1, line)) in &pieces {
+            let (layer, y) = (slots[*line].0, orient_y(slots[*line].1));
+            cx.l.wire(net, layer, (*x0, y), (*x1, y));
+        }
         // Row lines across the core, out to a router terminal in the gap.
         let term_x = core_x0 - 3 * SITE + layout::TRACK_X0;
         let line_end = core_x0 + col_x(cols - 1) + tw;
-        for net in &line_nets {
+        for (_, net) in line_nets.iter().enumerate().filter(|(i, _)| !(real && mask.is_some() && (bits_line..bits_line + k as usize).contains(i))) {
             let (layer, y) = slot_of(net);
             match layer {
                 Layer::Met3 => {
@@ -658,6 +814,26 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
             } else {
                 cx.l.wire(&bl, Layer::Met2, (bx, core_y0 + 400), (bx, y_above));
                 cx.term(&bl, Term::Node(Layer::Met2, bx, y_above));
+            }
+        }
+    }
+
+    // Write enables: a column line per group and word, like write data's.
+    if mask.is_some() {
+        let dx = cells::cell(&bit_gate).pins.iter().find(|p| p.0 == "GATE").map(|p| p.1).ok_or("a clock gate without GATE")?;
+        for (b, col) in (0..nb).flat_map(|b| (0..cols).map(move |col| (b, col))) {
+            let bk = &banks[b as usize];
+            if col % group_cols != 0 || col / k >= bk.bits || (nseg > 1 && b > 0) {
+                continue;
+            }
+            let j_below = (bank_y0(b) - M3_Y0 - M3_PITCH / 2) / M3_PITCH;
+            let y_below = M3_Y0 + j_below * M3_PITCH;
+            let top = if nseg > 1 { bank_y1(nb - 1) } else { bank_y1(b) };
+            let net = format!("nc_be_{}", group_of(col / k + bk.c0));
+            for g in 0..k {
+                let x = core_x0 + col_x(col) - group_w + i64::from(g) * gate_w + dx;
+                cx.l.wire(&net, Layer::Met2, (x, y_below), (x, top - 400));
+                cx.term(&net, Term::Node(Layer::Met2, x, y_below));
             }
         }
     }
@@ -770,6 +946,28 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
         cx.pin(f, "Q", &format!("nc_di_{c}"));
         flops.push(f);
     }
+    // Write enables: a latch that is open while clk is low, so the enable
+    // is still while a word's clock is high, and a buffer for its column.
+    let mut en_invs = Vec::new();
+    for e in 0..n_en {
+        let m = mask.unwrap_or(1);
+        let mid = col_mid(e * m);
+        if e % 4 == 0 {
+            let inv = cx.put_near(format!("beinv_{}", e / 4), "inv_2", &south, mid, core_x0, core_x1)?;
+            cell_area += cells::cell("inv_2").width;
+            cx.pin(inv, "Y", &format!("nc_ckn_{}", e / 4));
+            en_invs.push(inv);
+        }
+        let lat = cx.put_near(format!("belat_{e}"), "dlxtp_1", &south, mid, core_x0, core_x1)?;
+        cx.pin(lat, "D", &format!("byte_enable[{e}]"));
+        cx.pin(lat, "GATE", &format!("nc_ckn_{}", e / 4));
+        cx.pin(lat, "Q", &format!("nc_bel_{e}"));
+        let cell = sized("buf", &[2, 4, 8], (rows * k) as usize);
+        let buf = cx.put_near(format!("bebuf_{e}"), &cell, &south, mid, core_x0, core_x1)?;
+        cx.pin(buf, "A", &format!("nc_bel_{e}"));
+        cx.pin(buf, "X", &format!("nc_be_{e}"));
+        cell_area += cells::cell("dlxtp_1").width + cells::cell(&cell).width;
+    }
     // Predecoders and column enables, south-west.
     let sw_target = x_w0 + (core_x0 - x_w0) / 2;
     // The power bus rows hold cells too (the buses are met3, over them).
@@ -778,7 +976,10 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
         // Not the bus rows: a west-strip cell there has its met3 covered
         // by the bus and cannot get its outputs out.
         let mut v: Vec<usize> = all_rows.iter().copied().filter(|&r| r != band_s && r != band_n).collect();
-        v.sort_by_key(|&r| (r as i64 - band_s as i64).abs());
+        // Packed, the decoders spread up the strip from a quarter of the way
+        // up, where the address pins are, instead of crowding one corner.
+        let from = band_s as i64 + if room.pack.is_some() { (band_n - band_s) as i64 / 4 } else { 0 };
+        v.sort_by_key(|&r| (r as i64 - from).abs());
         v
     };
     let make_predecode = |cx: &mut Ctx, addr: &str, lines: &dyn Fn(usize, u32) -> String, loads: usize, tag: &str| -> Result<i64, String> {
@@ -931,6 +1132,7 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
     let mut sinks: Vec<usize> = cg_insts.clone();
     sinks.extend(&flops);
     sinks.extend(&read_flops);
+    sinks.extend(&en_invs);
     let mut clusters: Vec<Vec<usize>> = Vec::new();
     {
         // Group sinks by position: clock gates by row, flops by x.
@@ -950,13 +1152,13 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
         // could close the end of a bit line or column below it.
         let mut rows_sorted: Vec<usize> = all_rows.iter().copied().filter(|&r| r != band_s && r != band_n).collect();
         rows_sorted.sort_by_key(|&r| (r as i64 - row_t).abs());
-        let b = cx.put_near(format!("ckbuf_{ci}"), "clkbuf_4", &rows_sorted[..rows_sorted.len().min(6)], tx, x_w0, core_x1)?;
+        let b = cx.put_near(format!("ckbuf_{ci}"), "clkbuf_4", &rows_sorted[..rows_sorted.len().min(if room.pack.is_some() { 32 } else { 6 })], tx, x_w0, core_x1)?;
         cell_area += cells::cell("clkbuf_4").width;
         let net = format!("nc_ck_{ci}");
         cx.pin(b, "X", &net);
         cx.pin(b, "A", "nc_ckroot");
         for &s in cl {
-            cx.pin(s, "CLK", &net);
+            cx.pin(s, if en_invs.contains(&s) { "A" } else { "CLK" }, &net);
         }
         cl_bufs.push(b);
     }
@@ -1055,6 +1257,15 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
             cx.l.wire(&n, Layer::Met2, (xn, y_n), (xn, die.1 - 70));
             cx.term(&n, Term::Node(Layer::Met2, xn, y_n));
         }
+    }
+
+    // Write enables come in south too, near their bits.
+    for e in 0..n_en {
+        let n = format!("byte_enable[{e}]");
+        let x = free_track(snap_track(col_mid(e * mask.unwrap_or(1))) - 3 * SITE, &mut used_s)?;
+        cx.l.pins.push(Pin { name: n.clone(), dir: Dir::Input, layer: Layer::Met2, rect: (x - 140, 0, x + 140, PIN_LEN), power: None });
+        cx.l.wire(&n, Layer::Met2, (x, 70), (x, y_s));
+        cx.term(&n, Term::Node(Layer::Met2, x, y_s));
     }
 
     if spec.one_edge {
@@ -1217,6 +1428,7 @@ fn build_with(spec: &Spec, grow: i64, tight: bool, deadline: std::time::Instant)
     }
     cx.l.fill_met2_notches();
     cx.l.power = power;
+    cx.l.open_met4 = spec.open_met4;
 
     // ---- Fill every cell row end to end ----
     for r in 0..n_rows {

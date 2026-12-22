@@ -39,12 +39,14 @@ fn check(spec: &Spec, b: &Built) {
         pins.extend((0..spec.width).map(|i| format!("{d}[{i}]")));
         pins.extend((0..openlatch::index_bits(spec.depth)).map(|i| format!("{a}[{i}]")));
     }
+    pins.extend((0..spec.write_enables()).map(|i| format!("byte_enable[{i}]")));
     for p in pins {
         assert!(lef.contains(&format!("  PIN {p}\n")), "{}: no pin {p}", spec.name);
     }
     let n = b.counts();
     assert_eq!(n.flops, spec.width * (1 + if spec.sync_read { spec.reads.len() as u32 } else { 0 }));
-    assert_eq!(n.clock_gates, spec.depth.next_multiple_of(b.k) * spec.fold, "{}: one clock gate per word and slice", spec.name);
+    let words = spec.depth.next_multiple_of(b.k);
+    assert_eq!(n.clock_gates, words * (spec.fold + spec.write_enables()), "{}: one clock gate per word and slice, and one per write enable", spec.name);
     assert!(n.latches >= spec.width * spec.depth);
 }
 
@@ -120,6 +122,60 @@ fn every_pin_can_be_on_one_edge() {
     }
 }
 
+fn area(b: &Built) -> i64 {
+    b.layout.die.0 * b.layout.die.1
+}
+
+#[test]
+fn words_can_be_written_in_parts() {
+    let base = |w, d, m| Spec { write_size: Some(m), ..Spec::new(format!("part{w}x{d}m{m}"), w, d) };
+    for spec in [
+        base(32, 16, 8),
+        base(8, 5, 1),
+        base(12, 20, 4),
+        base(16, 100, 8),
+        Spec { fold: 2, ..base(32, 12, 8) },
+        Spec { words_per_row: Some(2), ..base(16, 32, 8) },
+        Spec { one_edge: true, turn: 1, reads: read_names(2), sync_read: true, ..base(16, 16, 8) },
+    ] {
+        let b = made(spec.clone());
+        assert!(b.layout.ports.iter().any(|p| p.0 == "byte_enable" && p.2 == spec.width / spec.write_size.unwrap()));
+        assert!(openlatch::verilog::model(&spec, "t").contains("byte_enable[nc_e]"));
+    }
+    // One enable for the whole word is no enable at all.
+    let whole = made(Spec { write_size: Some(8), ..Spec::new("w", 8, 8) });
+    assert_eq!(whole.layout.def(), made(Spec::new("w", 8, 8)).layout.def());
+}
+
+#[test]
+fn dense_is_never_larger() {
+    for (w, d) in [(8, 16), (32, 24), (16, 100)] {
+        let spec = Spec::new(format!("dense{w}x{d}"), w, d);
+        let (usual, dense) = (made(spec.clone()), made(Spec { dense: true, ..spec.clone() }));
+        assert!(area(&dense) < area(&usual), "{w}x{d}: {} against {}", area(&dense), area(&usual));
+        assert_eq!(dense.layout.def(), made(Spec { dense: true, ..spec }).layout.def());
+    }
+}
+
+/// Only the LEF's met4 changes, and it still covers every met4 shape.
+#[test]
+fn met4_can_be_left_open_where_it_is_unused() {
+    for turn in [0, 1] {
+        let spec = Spec { turn, ..Spec::new("open", 8, 32) };
+        let (shut, open) = (made(spec.clone()), made(Spec { open_met4: true, ..spec }));
+        assert_eq!(shut.layout.def(), open.layout.def());
+        let split = |b: &Built| {
+            let lef = b.layout.lef(&b.edge_free);
+            let at = lef.rfind("    LAYER met4 ;\n").unwrap();
+            (lef[..at].to_string(), lef[at..].to_string())
+        };
+        let ((a, _), (b, met4)) = (split(&shut), split(&open));
+        assert_eq!(a, b);
+        assert_eq!(met4.matches("RECT").count(), open.layout.met4_wiring().len());
+        assert!(!open.layout.met4_wiring().is_empty());
+    }
+}
+
 #[test]
 fn layouts_do_not_change_from_run_to_run() {
     let spec = Spec::new("same", 12, 20);
@@ -135,6 +191,8 @@ fn shapes_that_do_not_fit_are_errors() {
         (Spec { fold: 2, words_per_row: Some(2), ..Spec::new("both", 8, 16) }, "do not go together"),
         (Spec { fold: 4, ..Spec::new("narrow", 2, 16) }, "at most the word size"),
         (Spec::new("empty", 0, 16), "nothing to build"),
+        (Spec { write_size: Some(5), ..Spec::new("part", 8, 16) }, "does not divide"),
+        (Spec { write_size: Some(8), fold: 4, ..Spec::new("part", 16, 16) }, "does not divide"),
     ] {
         let e = build(&spec, ROUTE_TIMEOUT).unwrap_err();
         assert!(e.contains(want), "{e}");
