@@ -9,7 +9,7 @@ pub const USAGE: &str = "Usage: openlatch [options] [config file]\nUse -h for he
 
 pub const HELP: &str = "Usage: openlatch [options] [config file]
 
-Compiles a latch-array memory for SKY130, described by options, by a config
+Compiles a latch array for SKY130 or ASAP7, described by options, by a config
 file, or by both. The config file is a Python file of assignments, as
 OpenRAM's are (.py may be left off its name). Options win over it. Without a
 config file, --word_size and --num_words are required.
@@ -42,7 +42,8 @@ Its shape:
                                   wherever the macro itself has no met4
 
 Technology and corners:
-  -t, --tech, --tech_name NAME    technology (sky130)
+  -t, --tech, --tech_name NAME    sky130 (default) or asap7 (requires
+                                  --netlist_only, no layout or timing views)
       --process_corners LIST      such as TT,SS,FF (the default)
       --supply_voltages LIST      such as 1.8,1.6
       --temperatures LIST         such as 25,-40

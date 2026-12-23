@@ -7,6 +7,11 @@ use std::fmt::Write as _;
 
 /// Black-box module for synthesis of the levels above.
 pub fn blackbox(spec: &Spec, generator: &str) -> String {
+    format!("// {n}: latch-array macro laid out by {generator} (black box).\n(* blackbox *)\n{}endmodule\n", declaration(spec), n = spec.name)
+}
+
+/// The signal ports shared by a structural netlist and its black box.
+pub(crate) fn declaration(spec: &Spec) -> String {
     let abits = index_bits(spec.depth);
     let mut ports = vec!["clk".to_string(), "write_enable".into(), "write_addr".into(), "write_data".into()];
     let mut decl = format!("  input clk;\n  input write_enable;\n  input [{}:0] write_addr;\n  input [{}:0] write_data;\n", abits - 1, spec.width - 1);
@@ -19,7 +24,7 @@ pub fn blackbox(spec: &Spec, generator: &str) -> String {
         ports.push(d.clone());
         decl += &format!("  input [{}:0] {a};\n  output [{}:0] {d};\n", abits - 1, spec.width - 1);
     }
-    format!("// {n}: latch-array macro laid out by {generator} (black box).\n(* blackbox *)\nmodule {n} ({});\n{decl}endmodule\n", ports.join(", "), n = spec.name)
+    format!("module {n} ({});\n{decl}", ports.join(", "), n = spec.name)
 }
 
 /// The array's behaviour as module items, for ports `clk`, `write_enable`,
@@ -101,6 +106,10 @@ pub fn behaviour_masked(msb: &str, last: &str, abits: u32, reads: &[(String, Str
 
 /// Simulation model of the macro (Verilog-2001).
 pub fn model(spec: &Spec, generator: &str) -> String {
+    model_with_supplies(spec, generator, "VPWR", "VGND")
+}
+
+pub(crate) fn model_with_supplies(spec: &Spec, generator: &str, power: &str, ground: &str) -> String {
     let abits = index_bits(spec.depth);
     let mut names = vec!["clk".to_string(), "write_enable".into(), "write_addr".into(), "write_data".into()];
     let mut decl = format!("  input clk;\n  input write_enable;\n  input [{}:0] write_addr;\n  input [{}:0] write_data;\n", abits - 1, spec.width - 1);
@@ -118,7 +127,7 @@ pub fn model(spec: &Spec, generator: &str) -> String {
     let body: String = body.lines().map(|l| if l.starts_with('`') { format!("{l}\n") } else { format!("  {l}\n") }).collect();
     let body = body.replace("  for (nc_r", "  generate for (nc_r").replace("\n  end\n", "\n  end endgenerate\n");
     format!(
-        "// {n}: {generator} latch-array model\n// Words: {}\n// Word size: {}\n// Read ports: {}{}\n{}\nmodule {n} (\n`ifdef USE_POWER_PINS\n    VPWR,\n    VGND,\n`endif\n{ports}\n);\n`ifdef USE_POWER_PINS\n  inout VPWR;\n  inout VGND;\n`endif\n{decl}\n{body}endmodule\n",
+        "// {n}: {generator} latch-array model\n// Words: {}\n// Word size: {}\n// Read ports: {}{}\n{}\nmodule {n} (\n`ifdef USE_POWER_PINS\n    {power},\n    {ground},\n`endif\n{ports}\n);\n`ifdef USE_POWER_PINS\n  inout {power};\n  inout {ground};\n`endif\n{decl}\n{body}endmodule\n",
         spec.depth,
         spec.width,
         spec.reads.len(),

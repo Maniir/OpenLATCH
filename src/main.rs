@@ -13,7 +13,7 @@ use std::process::ExitCode;
 fn banner() {
     let bar = "=".repeat(78);
     println!("|{bar}|");
-    for l in [format!("OpenLATCH v{VERSION}"), String::new(), "A latch-array memory compiler for SKY130".into(), "https://github.com/maniir/OpenLATCH".into()] {
+    for l in [format!("OpenLATCH v{VERSION}"), String::new(), "SKY130 latch arrays and ASAP7 netlists".into(), "https://github.com/maniir/OpenLATCH".into()] {
         println!("|========={l:^60}=========|");
     }
     println!("|{bar}|");

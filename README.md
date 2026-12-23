@@ -5,6 +5,10 @@ memory in a short config file or on the command line; it gives you a hard macro:
 SPICE and a datasheet, checked with Magic (DRC) and Netgen (LVS) and timed with
 OpenROAD.
 
+For [ASAP7](#asap7-netlists), OpenLATCH also generates a structural Verilog
+netlist using 7.5-track RVT cells. Physical layout and timing reports in
+this guide apply to SKY130.
+
 It is to small memories what [OpenRAM](https://github.com/VLSIDA/OpenRAM) is to
 large ones, and it is used the same way: Python-style config files, the same
 option names, the same kinds of output file. There is no GUI.
@@ -283,7 +287,7 @@ These change the macro's outline, never its behaviour.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `tech_name` | `"sky130"` | The only technology |
+| `tech_name` | `"sky130"` | `sky130` or `asap7` (requires `netlist_only = True`) |
 | `process_corners` | `["TT", "SS", "FF"]` | Which processes to time |
 | `supply_voltages`, `temperatures` | sign-off corner of each process | Keep only the PDK's libraries at these voltages and temperatures |
 | `nominal_corner_only` | `False` | Only TT, 1.8 V, 25 °C |
@@ -322,7 +326,46 @@ that would change what the memory does (`num_banks`, `num_spare_rows`) are
 errors. A name that looks like a misspelt option gets a
 warning.
 
+## ASAP7 netlists
+
+Use a separate output directory for the ASAP7 views.
+
+```sh
+openlatch --tech asap7 --netlist_only --word_size 16 --num_words 32 \
+  --num_r_ports 2 --write_size 8 -o tags -p out/asap7
+```
+
+Use `tags.nl.v` in a downstream ASIC flow with the
+[OpenROAD ASAP7 platform](https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts/tree/master/flow/platforms/asap7)
+and its RVT cell libraries. Use `tags.v` for behavioural simulation or
+`tags.bb.v` as the black box. These three alternative module definitions
+share the same signal ports. The simulation model optionally exposes `VDD`
+and `VSS` under `USE_POWER_PINS`. The structural netlist uses implicit supplies.
+
+The mapper registers incoming data and uses an integrated clock gate per
+word and write lane. Each bit uses a high-transparent latch. Read ports
+each have a decoder and balanced AND/OR logic. `--sync_read` adds output
+flops. Only addresses below `num_words` are valid. The log reports the sum
+of the 1x LEF cell areas before placement, clock buffering or routing.
+
+The Rust entry point is `openlatch::asap7::map(&spec)`. The existing
+`openlatch::build` entry point remains specific to SKY130. ASAP7 does not
+produce LEF, GDS, Liberty, SPICE, DRC or LVS results. Omit physical shape
+and timing corner options and use the host flow for those steps.
+
+`cargo test --test asap7` checks masking and both read modes with Icarus
+Verilog when installed, using zero-delay cell models. Verify the pin
+directions and cell dimensions against your installed RVT LEF with
+
+```sh
+export OPENLATCH_ASAP7_LEF=/path/to/asap7/lef/asap7sc7p5t_28_R_1x_220121a.lef
+cargo test --lib asap7_matches_lef -- --ignored
+```
+
 ## Output files
+
+The table describes SKY130 builds. See [ASAP7 netlists](#asap7-netlists)
+for the logical views of that technology.
 
 | File | What it is |
 |---|---|
@@ -655,7 +698,7 @@ What does not:
   `wmask0`.
 - **Characterization** uses extracted parasitics and static timing, not SPICE,
   and is on by default. OpenRAM defaults to the analytical model.
-- **Only sky130**, with `sky130_fd_sc_hd`.
+- **Hard macros** use `sky130_fd_sc_hd`. ASAP7 supports logical netlists.
 
 ## Using OpenLATCH as a library
 
