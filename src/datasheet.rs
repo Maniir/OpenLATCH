@@ -21,7 +21,7 @@ pub fn html(opts: &Options, spec: &Spec, b: &Built, corners: &[Corner], r: &Resu
     let mut facts = vec![
         row("Words", spec.depth.to_string()),
         row("Word size", format!("{} bits", spec.width)),
-        row("Write ports", "1".into()),
+        row("Write ports", spec.mask().map_or("1".into(), |m| format!("1, an enable per {m} bits"))),
         row("Read ports", format!("{} ({})", spec.reads.len(), if spec.sync_read { "registered: data one cycle after the address" } else { "combinational" })),
         row("Width x height", format!("{w:.2} x {h:.2} µm")),
         row("Area", format!("{:.0} µm² ({:.1} µm² per bit)", w * h, w * h / bits)),
@@ -49,6 +49,9 @@ pub fn html(opts: &Options, spec: &Spec, b: &Built, corners: &[Corner], r: &Resu
         pin("write_addr", "in", abits, 0, ""),
         pin("write_data", "in", spec.width, 3, ""),
     ];
+    if let Some(m) = spec.mask() {
+        pins.push(pin("byte_enable", "in", spec.write_enables(), 3, &format!("Bit i lets a write change bits {m}i to {m}i + {} of the word", m - 1)));
+    }
     for (a, d) in &spec.reads {
         pins.push(pin(a, "in", abits, 0, ""));
         pins.push(pin(d, "out", spec.width, 1, ""));

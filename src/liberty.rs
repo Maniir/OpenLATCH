@@ -54,7 +54,8 @@ pub fn analytical(spec: &Spec, b: &Built, corner: &str, generator: &str) -> Stri
         s,
         "/* {n}: latch array laid out by {generator}. Fallback timing model ({corner}): estimates, not characterised. */\nlibrary ({n}) {{\n  delay_model : table_lookup;\n  time_unit : \"1ns\";\n  voltage_unit : \"1V\";\n  current_unit : \"1mA\";\n  capacitive_load_unit (1, pf);\n  pulling_resistance_unit : \"1kohm\";\n  leakage_power_unit : \"1nW\";\n  nom_process : 1.0;\n  nom_voltage : {volt};\n  nom_temperature : {temp};\n  default_max_transition : 1.5;\n  operating_conditions ({corner}) {{ process : 1.0; voltage : {volt}; temperature : {temp}; }}\n  default_operating_conditions : {corner};"
     );
-    for (t, w) in [("nc_data", spec.width), ("nc_addr", abits)] {
+    let enables = spec.write_enables();
+    for (t, w) in [("nc_data", spec.width), ("nc_addr", abits)].into_iter().chain((enables > 0).then_some(("nc_be", enables))) {
         let _ = writeln!(s, "  type ({t}) {{ base_type : array; data_type : bit; bit_width : {w}; bit_from : {}; bit_to : 0; downto : true; }}", w - 1);
     }
     let _ = writeln!(s, "  cell ({n}) {{\n    area : {area:.3};\n    interface_timing : true;\n    pin (clk) {{ direction : input; clock : true; capacitance : 0.02; }}");
@@ -66,6 +67,9 @@ pub fn analytical(spec: &Spec, b: &Built, corner: &str, generator: &str) -> Stri
     let _ = writeln!(s, "    pin (write_enable) {{\n      direction : input; capacitance : 0.005;\n{}\n    }}", check(wsetup));
     let _ = writeln!(s, "    bus (write_addr) {{\n      bus_type : nc_addr; direction : input; capacitance : 0.005;\n{}\n    }}", check(wsetup));
     let _ = writeln!(s, "    bus (write_data) {{\n      bus_type : nc_data; direction : input; capacitance : 0.003;\n{}\n    }}", check(dsetup));
+    if enables > 0 {
+        let _ = writeln!(s, "    bus (byte_enable) {{\n      bus_type : nc_be; direction : input; capacitance : 0.003;\n{}\n    }}", check(wsetup));
+    }
     for (a, d) in &spec.reads {
         if spec.sync_read {
             let _ = writeln!(s, "    bus ({a}) {{\n      bus_type : nc_addr; direction : input; capacitance : 0.005;\n{}\n    }}", check(access + 0.2 * scale));

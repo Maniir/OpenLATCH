@@ -11,6 +11,8 @@ w=$(($(sed -n 's/.*input \[\([0-9]*\):0\] write_data;.*/\1/p' "$model") + 1))
 a=$(($(sed -n 's/.*input \[\([0-9]*\):0\] write_addr;.*/\1/p' "$model") + 1))
 r=$(grep -c 'output \[' "$model")
 d=$(sed -n 's/^\/\/ Words: //p' "$dir/$name.v")
+m=$(sed -n 's/^\/\/ Bits per write enable: //p' "$dir/$name.v"); be=""
+if [ -n "$m" ]; then be=", .byte_enable(be)"; else m=$w; all=1; fi
 sync=0; grep -q '(registered)' "$dir/$name.v" && sync=1
 pdk=""
 for p in "$OPENLATCH_PDK_ROOT" "$PDK_ROOT" "$HOME/.ciel" "$HOME"/.ciel/ciel/sky130/versions/*; do
@@ -26,8 +28,8 @@ cat > "$tmp/tb.v" <<T
 \`timescale 1ns / 1ps
 module tb;
   reg clk = 0; always #50 clk = ~clk;
-  reg we = 0; reg [$a-1:0] wa = 0; reg [$w-1:0] wd = 0; reg [$r*$a-1:0] ra = 0; wire [$r*$w-1:0] rd;
-  $name dut (.clk(clk), .write_enable(we), .write_addr(wa), .write_data(wd)$pins);
+  reg we = 0; reg [$a-1:0] wa = 0; reg [$w-1:0] wd = 0; reg [$w/$m-1:0] be = 0; reg [$r*$a-1:0] ra = 0; wire [$r*$w-1:0] rd;
+  $name dut (.clk(clk), .write_enable(we), .write_addr(wa), .write_data(wd)$be$pins);
   reg [$w-1:0] mem [0:$d-1]; reg known [0:$d-1];
   reg [$r*$w-1:0] q; reg [$r-1:0] qk = 0;
   integer i, n, errors = 0, checks = 0; reg [$a-1:0] ad; reg [$w-1:0] want, got; reg ok;
@@ -46,10 +48,14 @@ module tb;
         end
         q[i*$w +: $w] = mem[ad]; qk[i] = known[ad];
       end
-      if (we) begin mem[wa] = wd; known[wa] = 1; end
+      if (we) begin
+        // Whole words first, so every word is known before its parts change.
+        for (i = 0; i < $w/$m; i = i + 1) if (be[i]) mem[wa][i*$m +: $m] = wd[i*$m +: $m];
+        if (&be) known[wa] = 1;
+      end
       // Inputs change just after the edge, as flop outputs do.
       #2;
-      we = \$random; wd = {(($w+31)/32){\$random}}; 
+      we = \$random; wd = {(($w+31)/32){\$random}}; be = n < $d || ${all:-0} ? ~0 : {(($w/$m+31)/32){\$random}};
       // Read the word just written often, to check write-then-read.
       for (i = 0; i < $r; i = i + 1) ra[i*$a +: $a] = (\$random & 3) == 0 ? wa : \$unsigned(\$random) % $d;
       wa = n < $d ? n : \$unsigned(\$random) % $d; if (n < $d) we = 1;

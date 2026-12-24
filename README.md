@@ -14,10 +14,10 @@ openlatch macros/latch_configs/example_sky130_16x32.py
 openlatch --word_size 32 --num_words 16 -o my_latch -p macro/my_latch
 ```
 
-![A 16-word, 8-bit latch array with its parts labelled: the core of latches, the west strip of decoders and clock gates, the write data flip-flops, the address predecoders and the read outputs](docs/images/anatomy.png)
+![A 16-word, 8-bit latch array with its parts labelled: the core of latches, the west strip of decoders and clock gates, the write data flip-flops, the address predecoders and clock buffers, and the read outputs](docs/images/anatomy.png)
 
-*A finished macro: 16 words of 8 bits. [How it works](#how-it-works) explains
-the parts.*
+*A finished macro: 16 words of 8 bits, made with [`dense = True`](#choosing-a-shape).
+[How it works](#how-it-works) explains the parts.*
 
 **Contents:**
 [When to use it](#when-to-use-a-latch-array) ·
@@ -264,6 +264,7 @@ Relative output paths are relative to where you run the command.
 | `num_w_ports` | 1 | Must be 1 |
 | `num_rw_ports` | 0 | Must be 0 |
 | `sync_read` | `False` | Register the read data: it comes one cycle after the address |
+| `write_size` | `None` | Bits per write enable, dividing `word_size`: adds a `byte_enable` pin per that many bits. `None` writes whole words |
 
 ### Its shape
 
@@ -275,6 +276,8 @@ These change the macro's outline, never its behaviour.
 | `rows_per_word` | 1 | 1, 2 or 4: each word folded over that many rows, narrower and taller. Not with `words_per_row` |
 | `rotate` | `"none"` | `"cw"` or `"ccw"`: turn the finished macro a quarter |
 | `pin_edge` | `"none"` | `"south"`, `"north"`, `"west"` or `"east"`: every pin on that one edge (see [One pin edge](#one-pin-edge)); not with `rotate` |
+| `dense` | `False` | Try narrower strips and fewer rows around the core and keep the smallest layout that routes. Layout can take several times as long |
+| `open_met4` | `False` | The LEF blocks met4 only where the macro has met4 (see [Using a macro](#using-a-macro-in-a-chip)) |
 
 ### Corners
 
@@ -315,8 +318,8 @@ Corners must be ones `sky130_fd_sc_hd` has a library for:
 
 OpenRAM options for parts a latch array does not have, such as
 `replica_bitcell` or `route_supplies`, are accepted and have no effect. Ones
-that would change what the memory does (`write_size`, `num_banks`,
-`num_spare_rows`) are errors. A name that looks like a misspelt option gets a
+that would change what the memory does (`num_banks`, `num_spare_rows`) are
+errors. A name that looks like a misspelt option gets a
 warning.
 
 ## Output files
@@ -347,6 +350,7 @@ warning.
 | `write_enable` | in | 1 | west | Active high |
 | `write_addr` | in | log2(words) | west | |
 | `write_data` | in | word size | south | |
+| `byte_enable` | in | word size / `write_size` | south | Only with `write_size` |
 | `read_addr` | in | log2(words) | west | |
 | `read_data` | out | word size | north | |
 | `VPWR`, `VGND` | inout | 1 | met4 straps, south to north | |
@@ -364,7 +368,7 @@ data and read data side by side at its column. The macro can then be placed
 against the edge of its parent block with every pin facing the logic it
 serves.
 
-![The same 16-word, 8-bit array three ways: as it comes, with read data north, write data south and the controls west; with pin_edge = "south", where the read outputs sit beside the write flops and every pin is on the south edge; and with pin_edge = "west", the same layout turned](docs/images/pinedge.png)
+![The same 16-word, 8-bit array three ways, all with dense = True: with the default pin edges, read data north, write data south and the controls west; with pin_edge = "south", where the read outputs sit beside the write flops and every pin is on the south edge; and with pin_edge = "west", the same layout turned](docs/images/pinedge.png)
 
 ```sh
 openlatch --word_size 8 --num_words 16 --pin_edge south -o my_latch
@@ -381,7 +385,8 @@ pin_edge = "south"
 The read muxes, output inverters and read flops move from the north strip down
 beside the write data flops, and the bit lines run down to them. The macro
 keeps its size: the rows that held the read logic in the north move to the
-south.
+south. With `dense`, as in the picture, the two layouts are searched separately
+and can differ slightly.
 
 `"north"` is that layout mirrored top to bottom. `"west"` is it turned a
 quarter clockwise and `"east"` counterclockwise, so `pin_edge` does not go
@@ -402,6 +407,9 @@ read_data                  ?   | old   | D             sync_read = True
 
 - **Write.** `write_enable`, `write_addr` and `write_data` are sampled at a
   rising clock edge. The word reads back from the next cycle on.
+- **Write enables.** With `write_size`, bit *i* of `byte_enable` lets a write
+  change group *i* of the word's bits; the other groups keep their value. It is
+  sampled with `write_enable`, which must be high too.
 - **Read.** Combinational: `read_data` follows `read_addr`. With `sync_read`
   the data is registered at the rising edge.
 - **Reading the word being written** gives the old word at that clock edge.
@@ -439,6 +447,10 @@ MACROS:
   running across them connects with vias. For a rotated macro the straps still
   run south to north. Do not turn the macro a quarter in the floorplan; use
   `rotate`, which keeps the straps vertical.
+- **Routing over it.** met5 is free. The LEF blocks all of met4 apart from the
+  power pins, unless `open_met4 = True`: then it blocks only the macro's own
+  met4 wires, and the chip can route between the straps. The timing models do not
+  include coupling to wires of the chip above.
 - **Clock.** The timing models carry the macro's clock delay in its setup, hold
   and clock-to-output arcs. They leave out `clock_tree_path` arcs on purpose: with
   them, clock tree synthesis above delays every flop around the macro to match it.
@@ -467,7 +479,8 @@ two neighbouring words:
 - **West strip:** each word's write decode gate, clock gate (`dlclkp`) and read
   select drivers.
 - **South strip:** one flip-flop per bit for the write data, the address
-  predecoders and the clock buffers.
+  predecoders and the clock buffers. With `dense`, predecoders and clock buffers
+  go wherever there is room around the core.
 - **North strip:** inverters that drive `read_data`, muxes when a bit has more
   than one bit line, and the flops of `sync_read`.
 
@@ -487,6 +500,11 @@ close. That is what the south flops are for:
 4. At the falling edge the latches close. The flops do not change until the next
    rising edge, half a cycle later, which is the hold margin.
 
+With `write_size`, each word has a second clock gate per group of bits, in the
+core at the group's west end. It passes the word's clock on only when the
+group's enable is set. A latch in the south strip, open while the clock is low,
+holds the enable still while the word's clock is high.
+
 So one row of flip-flops serves every word, and each bit costs a latch instead
 of a flip-flop.
 
@@ -496,7 +514,7 @@ of the worst setup slack.
 
 ### Other shapes
 
-![Seven arrays at the same scale: 16 x 64 bits flat and folded, two read ports, 128 words with two per row, 16 x 32 plain and turned, and 256 words in two segments](docs/images/shapes.png)
+![Eight arrays at the same scale, all with dense = True: 16 x 64 bits flat and folded, two read ports, 128 words with two per row, 16 x 32 plain, with byte enables and turned, and 256 words in two segments](docs/images/shapes.png)
 
 - **`words_per_row`** interleaves words by bit: with 2, columns hold bit 0 of
   word 0, bit 0 of word 1, bit 1 of word 0, and so on. Each word keeps its own
@@ -507,6 +525,8 @@ of the worst setup slack.
 - **Segments.** A bit line spans at most 64 rows. Deeper arrays are cut
   automatically into 2, 4 or 8 stacked segments with their own bit lines, and a
   mux picks the segment by the high address bits.
+- **`write_size`** adds the second clock gates, one column of them at the west
+  end of each group of bits (yellow in the picture).
 - **`rotate`** turns the finished layout, then redraws the power straps
   vertically.
 - **`pin_edge`** moves the read logic south and every pin to the south edge,
@@ -552,7 +572,9 @@ models, and no SPICE simulation is run.
 ### The pictures
 
 The layouts in this README are drawn from OpenLATCH's GDS files and labelled
-afterwards. All of them passed DRC and LVS. Colours: green diffusion, red gates,
+afterwards. They use `dense = True`, apart from the close-up of two tiles, which
+are the same either way, and the plain half of the `dense` comparison. All of
+them passed DRC and LVS. Colours: green diffusion, red gates,
 light blue local interconnect, blue met1, purple met2, teal met3, orange met4.
 
 ### The source
@@ -576,6 +598,21 @@ Run with `--no_gds` to see a size, then change one option at a time.
 
 - **Too wide and flat** (wide words, few words): `rows_per_word = 2` or `4`.
 - **Too tall and narrow** (many words): `words_per_row = 2` or `4`.
+- **Too large:** `dense = True`. Layout only, one read port unless noted:
+
+  | Array | Usual, µm | `dense`, µm | Smaller by |
+  |---|---|---|---|
+  | 16 x 8, `sync_read` | 101.66 x 65.28 | 90.16 x 62.56 | 15 % |
+  | 16 x 32 | 287.96 x 62.56 | 273.70 x 59.84 | 9 % |
+  | 32 x 32, 2 read ports | 364.78 x 111.52 | 351.90 x 103.36 | 11 % |
+  | 64 x 32 | 299.00 x 198.56 | 273.70 x 190.40 | 12 % |
+  | 48 x 64 | 541.88 x 157.76 | 527.16 x 149.60 | 8 % |
+
+  ![The same 64 x 32 array with and without dense, at the same scale: the core of latches is identical, and the strip of decoders beside it is about half as wide](docs/images/dense.png)
+
+  Read delay stays practically the same. The search is bounded by
+  `route_timeout`; running out of time is an error, so the same options always
+  give the same layout.
 - **Pins on the wrong sides, or the wrong way round for the slot:** `rotate`.
 - **Against a wall, all pins facing in:** `pin_edge`.
 - **Reads too slow:** `sync_read = True`, or fewer rows. Delay grows with the
@@ -588,6 +625,8 @@ Limits:
 | Rows (`num_words / words_per_row`) | 2 to 512 |
 | `num_words` with `rows_per_word` above 1 | 2 to 64 |
 | `words_per_row` + `num_r_ports` (or 1 + `num_r_ports`) | at most 6 |
+| With `write_size`: 2 x `words_per_row` + `num_r_ports` | at most 6 |
+| `write_size` with `rows_per_word` above 1 | must divide the bits in each row |
 | `rows_per_word` | every slice must get bits: a 6-bit word folds in 2, not 4 |
 
 Arrays with 4 or more lines per row (`words_per_row` + `num_r_ports`) are crowded
@@ -612,7 +651,8 @@ What does not:
 - **Power pins** are `VPWR` and `VGND`, not `vccd1` and `vssd1`.
 - **Reads** are combinational by default. `sync_read = True` is closer to an
   OpenRAM read.
-- **No byte write masks.** Build one array per byte, or write whole words.
+- **Write masks** use OpenRAM's `write_size`, but the pin is `byte_enable`, not
+  `wmask0`.
 - **Characterization** uses extracted parasitics and static timing, not SPICE,
   and is on by default. OpenRAM defaults to the analytical model.
 - **Only sky130**, with `sky130_fd_sc_hd`.

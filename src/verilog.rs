@@ -10,6 +10,10 @@ pub fn blackbox(spec: &Spec, generator: &str) -> String {
     let abits = index_bits(spec.depth);
     let mut ports = vec!["clk".to_string(), "write_enable".into(), "write_addr".into(), "write_data".into()];
     let mut decl = format!("  input clk;\n  input write_enable;\n  input [{}:0] write_addr;\n  input [{}:0] write_data;\n", abits - 1, spec.width - 1);
+    if spec.mask().is_some() {
+        ports.push("byte_enable".into());
+        decl += &format!("  input [{}:0] byte_enable;\n", spec.write_enables() - 1);
+    }
     for (a, d) in &spec.reads {
         ports.push(a.clone());
         ports.push(d.clone());
@@ -24,6 +28,11 @@ pub fn blackbox(spec: &Spec, generator: &str) -> String {
 /// address width. `always_latch` picks SystemVerilog latches over
 /// `always @*`.
 pub fn behaviour(msb: &str, last: &str, abits: u32, reads: &[(String, String)], sync_read: bool, always_latch: bool) -> String {
+    behaviour_masked(msb, last, abits, reads, sync_read, always_latch, None)
+}
+
+/// The same with a `byte_enable` port of a bit per `mask` bits of the word.
+pub fn behaviour_masked(msb: &str, last: &str, abits: u32, reads: &[(String, String)], sync_read: bool, always_latch: bool, mask: Option<u32>) -> String {
     let latch = |cond: &str| if always_latch { format!("always_latch if ({cond})") } else { format!("always @* if ({cond})") };
     let amsb = abits - 1;
     let mut t = format!(
@@ -58,6 +67,28 @@ pub fn behaviour(msb: &str, last: &str, abits: u32, reads: &[(String, String)], 
         latch("!clk"),
         latch("nc_gclk")
     );
+    if let Some(m) = mask {
+        // Each group of bits has a clock gate of its own.
+        let top = m - 1;
+        let groups = format!("(({msb}) + 1) / {m}");
+        for (from, to) in [
+            (
+                "    always @(posedge clk) if (write_enable && write_addr == NC_ADDR) nc_q <= write_data;\n".to_string(),
+                format!("    integer nc_e;\n    always @(posedge clk) if (write_enable && write_addr == NC_ADDR)\n        for (nc_e = 0; nc_e < {groups}; nc_e = nc_e + 1)\n            if (byte_enable[nc_e]) nc_q[nc_e*{m} +: {m}] <= write_data[nc_e*{m} +: {m}];\n"),
+            ),
+            (
+                format!("    reg nc_en;\n    {} nc_en <= write_enable && write_addr == NC_ADDR;\n    wire nc_gclk = clk && nc_en;\n    {} nc_q <= nc_wdata;\n", latch("!clk"), latch("nc_gclk")),
+                format!(
+                    "    genvar nc_e;\n    for (nc_e = 0; nc_e < {groups}; nc_e = nc_e + 1) begin : nc_part\n        reg nc_en;\n        {} nc_en <= write_enable && write_addr == NC_ADDR && byte_enable[nc_e];\n        wire nc_gclk = clk && nc_en;\n        {} nc_q[nc_e*{m} + {top}:nc_e*{m}] <= nc_wdata[nc_e*{m} + {top}:nc_e*{m}];\n    end\n",
+                    latch("!clk"),
+                    latch("nc_gclk")
+                ),
+            ),
+        ] {
+            assert!(t.contains(&from), "the write part of the model");
+            t = t.replace(&from, &to);
+        }
+    }
     for (k, (addr, data)) in reads.iter().enumerate() {
         if sync_read {
             let _ = writeln!(t, "reg [{msb}:0] nc_rd{k};\nalways @(posedge clk) nc_rd{k} <= nc_word[{addr}];\nassign {data} = nc_rd{k};");
@@ -73,21 +104,26 @@ pub fn model(spec: &Spec, generator: &str) -> String {
     let abits = index_bits(spec.depth);
     let mut names = vec!["clk".to_string(), "write_enable".into(), "write_addr".into(), "write_data".into()];
     let mut decl = format!("  input clk;\n  input write_enable;\n  input [{}:0] write_addr;\n  input [{}:0] write_data;\n", abits - 1, spec.width - 1);
+    if spec.mask().is_some() {
+        names.push("byte_enable".into());
+        decl += &format!("  input [{}:0] byte_enable;\n", spec.write_enables() - 1);
+    }
     for (a, d) in &spec.reads {
         names.extend([a.clone(), d.clone()]);
         decl += &format!("  input [{}:0] {a};\n  output [{}:0] {d};\n", abits - 1, spec.width - 1);
     }
     let ports = names.iter().map(|n| format!("    {n}")).collect::<Vec<_>>().join(",\n");
-    let body = behaviour(&(spec.width - 1).to_string(), &(spec.depth - 1).to_string(), abits, &spec.reads, spec.sync_read, false);
+    let body = behaviour_masked(&(spec.width - 1).to_string(), &(spec.depth - 1).to_string(), abits, &spec.reads, spec.sync_read, false, spec.mask());
     // Compiler directives stay at the left margin.
     let body: String = body.lines().map(|l| if l.starts_with('`') { format!("{l}\n") } else { format!("  {l}\n") }).collect();
-    let body = body.replace("  for (nc_r", "  generate for (nc_r").replace("  end\n", "  end endgenerate\n");
+    let body = body.replace("  for (nc_r", "  generate for (nc_r").replace("\n  end\n", "\n  end endgenerate\n");
     format!(
-        "// {n}: {generator} latch-array model\n// Words: {}\n// Word size: {}\n// Read ports: {}{}\n\nmodule {n} (\n`ifdef USE_POWER_PINS\n    VPWR,\n    VGND,\n`endif\n{ports}\n);\n`ifdef USE_POWER_PINS\n  inout VPWR;\n  inout VGND;\n`endif\n{decl}\n{body}endmodule\n",
+        "// {n}: {generator} latch-array model\n// Words: {}\n// Word size: {}\n// Read ports: {}{}\n{}\nmodule {n} (\n`ifdef USE_POWER_PINS\n    VPWR,\n    VGND,\n`endif\n{ports}\n);\n`ifdef USE_POWER_PINS\n  inout VPWR;\n  inout VGND;\n`endif\n{decl}\n{body}endmodule\n",
         spec.depth,
         spec.width,
         spec.reads.len(),
         if spec.sync_read { " (registered)" } else { "" },
+        spec.mask().map_or(String::new(), |m| format!("// Bits per write enable: {m}\n")),
         n = spec.name
     )
 }
