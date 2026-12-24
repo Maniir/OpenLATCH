@@ -2,7 +2,7 @@
 name = "openlatch"
 version = "0.1.0"
 edition = "2024"
-description = "An open-source latch-array memory compiler for the SKY130 PDK"
+description = "An open-source latch-array compiler for SKY130 hard macros and ASAP7 netlists"
 license = "BSD-3-Clause"
 repository = "https://github.com/maniir/OpenLATCH"
 readme = "README.md"

@@ -45,8 +45,11 @@ pub fn run(opts: &Options, config: Config, log: &mut Log) -> Result<(), String> 
 }
 
 fn build_and_save(opts: &Options, config: Config, out: &Path, log: &mut Log) -> Result<(), String> {
-    let spec = opts.spec();
     let (corners, notes) = opts.corners()?;
+    if opts.tech_name == "asap7" {
+        return save_asap7(opts, config, out, log);
+    }
+    let spec = opts.spec();
     for n in notes {
         log.warning(&n);
     }
@@ -85,20 +88,7 @@ fn build_and_save(opts: &Options, config: Config, out: &Path, log: &mut Log) -> 
         write(log, "LEF", &at(".lef"), &b.layout.lef(&b.edge_free))?;
         write(log, "DEF", &at(".def"), &b.layout.def())?;
     }
-    if let Config::Text(text) = config {
-        write(log, "Config", &at(".py"), text)?;
-    }
-    if let Config::File(src) = config {
-        let dst = at(".py");
-        let same = std::fs::canonicalize(src).ok().is_some_and(|s| std::fs::canonicalize(&dst).ok() == Some(s));
-        if !same {
-            log.print(&format!("Config: Writing to {}", dst.display()));
-            std::fs::copy(src, &dst).map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
-        }
-    }
-    if opts.output_extended_config {
-        write(log, "Extended Config", &at("_extended.py"), &opts.extended_config())?;
-    }
+    save_config(opts, config, out, log)?;
 
     let mut results = Results::default();
     let mut failed = None;
@@ -130,6 +120,48 @@ fn build_and_save(opts: &Options, config: Config, out: &Path, log: &mut Log) -> 
         }
     }
     if bad.is_empty() { Ok(()) } else { Err(bad.join(", ")) }
+}
+
+fn save_config(opts: &Options, config: Config, out: &Path, log: &mut Log) -> Result<(), String> {
+    let at = |suffix: &str| out.join(format!("{}{suffix}", opts.output_name));
+    if let Config::Text(text) = config {
+        write(log, "Config", &at(".py"), text)?;
+    }
+    if let Config::File(src) = config {
+        let dst = at(".py");
+        let same = std::fs::canonicalize(src).ok().is_some_and(|s| std::fs::canonicalize(&dst).ok() == Some(s));
+        if !same {
+            log.print(&format!("Config: Writing to {}", dst.display()));
+            std::fs::copy(src, &dst).map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
+        }
+    }
+    if opts.output_extended_config {
+        write(log, "Extended Config", &at("_extended.py"), &opts.extended_config())?;
+    }
+    Ok(())
+}
+
+/// Keep ASAP7 out of the SKY130 tiler, analytical models and signoff flow.
+fn save_asap7(opts: &Options, config: Config, out: &Path, log: &mut Log) -> Result<(), String> {
+    let spec = opts.spec();
+    let name = &spec.name;
+    let at = |suffix: &str| out.join(format!("{name}{suffix}"));
+    // Refuse to mix technologies or leave old physical views alongside the
+    // new logical views. Preserve the previous run for inspection.
+    for entry in std::fs::read_dir(out).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let Some(tail) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix(name)) else { continue };
+        if matches!(tail, ".gds" | ".def" | ".lef" | ".sp" | ".ext.sp" | ".pnl.v" | ".html" | ".json" | ".reports" | ".lib") || tail.starts_with('_') && tail.ends_with(".lib") {
+            return Err(format!("{} exists. Choose a separate output folder or name for the ASAP7 netlist.", path.display()));
+        }
+    }
+    let mapped = crate::asap7::map(&spec)?;
+    log.print("Technology: ASAP7 7.5t RVT, netlist only. No layout or timing views.");
+    log.print(&format!("{} cells, {:.5} um2 of cell area before placement", mapped.instances, mapped.cell_area_um2()));
+    write(log, "Netlist", &at(".nl.v"), &mapped.verilog)?;
+    write(log, "Verilog", &at(".v"), &verilog::model_with_supplies(&spec, "OpenLATCH ASAP7", "VDD", "VSS"))?;
+    write(log, "Black box", &at(".bb.v"), &format!("(* blackbox *)\n{}endmodule\n", verilog::declaration(&spec)))?;
+    save_config(opts, config, out, log)
 }
 
 /// Magic, Netgen and OpenROAD: GDS, checks and timing models.

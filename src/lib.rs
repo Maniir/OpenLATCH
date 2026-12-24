@@ -1,4 +1,4 @@
-//! OpenLATCH: a latch-array memory compiler for the SKY130 PDK.
+//! OpenLATCH: SKY130 hard macros and ASAP7 standard-cell netlists.
 //!
 //! The generator places every cell and draws every wire itself
 //! ([`array`], [`router`], [`layout`]). Magic, Netgen and OpenROAD then turn
@@ -15,6 +15,7 @@
 //! ```
 
 pub mod array;
+pub mod asap7;
 pub mod cells;
 pub mod compiler;
 pub mod config;

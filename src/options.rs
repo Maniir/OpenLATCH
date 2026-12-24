@@ -256,9 +256,7 @@ impl Options {
         if self.word_size > 4096 {
             return Err("word_size is at most 4096".into());
         }
-        if self.tech_name != "sky130" && self.tech_name != "sky130A" {
-            return Err(format!("tech_name \"{}\" is not supported: latch arrays are built for sky130", self.tech_name));
-        }
+        self.check_technology()?;
         if self.num_rw_ports != 0 || self.num_w_ports != 1 {
             return Err(format!(
                 "a latch array has one write port and separate read ports: set num_rw_ports = 0, num_w_ports = 1 and num_r_ports (here {} rw, {} w, {} r)",
@@ -302,6 +300,24 @@ impl Options {
         Ok(())
     }
 
+    /// Also checked by the compiler for clients that construct Options directly.
+    pub(crate) fn check_technology(&self) -> Result<(), String> {
+        match self.tech_name.as_str() {
+            "sky130" | "sky130A" => Ok(()),
+            "asap7" if !self.netlist_only => Err("ASAP7 supports standard-cell netlists only. Use --netlist_only. Hard layout and characterization are unavailable.".into()),
+            "asap7" if self.words_per_row.is_some() || self.rows_per_word != 1 || self.rotate != "none" || self.pin_edge != "none" || self.dense || self.open_met4 => {
+                Err("ASAP7 netlists have no physical layout. Omit words_per_row, rows_per_word, rotate, pin_edge, dense and open_met4.".into())
+            }
+            "asap7" if self.nominal_corner_only || !self.process_corners.is_empty() || !self.supply_voltages.is_empty() || !self.temperatures.is_empty() || !self.use_specified_corners.is_empty() => {
+                Err("ASAP7 netlists are untimed. Omit corner options and supply Liberty files to the downstream flow.".into())
+            }
+            "asap7" => Ok(()),
+            name => Err(format!("tech_name \"{name}\" is not supported: use sky130 or asap7 (netlists only)")),
+        }
+    }
+
+    /// Logical interface and SKY130 placement preferences. For ASAP7 call
+    /// [crate::asap7::map] with this spec instead of [crate::build].
     pub fn spec(&self) -> Spec {
         Spec {
             name: self.output_name.clone(),
@@ -382,6 +398,10 @@ impl Options {
     /// The corners to time, the nominal one first when it is among them,
     /// and a note per combination the PDK has no library for.
     pub fn corners(&self) -> Result<(Vec<Corner>, Vec<String>), String> {
+        self.check_technology()?;
+        if self.tech_name == "asap7" {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let mut notes = Vec::new();
         let mut out: Vec<Corner> = Vec::new();
         if !self.use_specified_corners.is_empty() {
